@@ -28,6 +28,7 @@ use std::fmt;
 use std::io::{Error as IoError, ErrorKind};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -430,6 +431,11 @@ pub struct CommandInterfaceConnection {
     log_senders_map: SynchronizedSenderMap<LogResponse>,
     /// Request ID to events sender mapping.
     events_senders_map: SynchronizedSenderMap<EventEntry>,
+    /// Incremented every time the stream is lost. Campaigns are bound to the stream their request
+    /// was written to, as the Ankaios server does not resume them on a new stream.
+    stream_epoch: Arc<AtomicU64>,
+    /// The [`stream_epoch`](Self::stream_epoch) at the time of the last written request.
+    request_epoch: u64,
 }
 
 /// What the reader task needs from a connection: read the next message, or (re)connect. Lets
@@ -570,6 +576,7 @@ async fn run_reader_loop<T: ReaderTransport>(
     response_sender: mpsc::Sender<Response>,
     mut logs_sender_map: SynchronizedSenderMap<LogResponse>,
     mut events_sender_map: SynchronizedSenderMap<EventEntry>,
+    stream_epoch: Arc<AtomicU64>,
 ) {
     loop {
         read_until_disconnected(
@@ -587,7 +594,13 @@ async fn run_reader_loop<T: ReaderTransport>(
                 return;
             }
             *state_guard = CommandInterfaceState::Reconnecting;
+            // The campaigns of the lost stream are not resumed by the server. Bumping the epoch
+            // first rejects late registrations, then dropping the senders closes the receivers
+            // once they drained the buffered messages.
+            stream_epoch.fetch_add(1, Ordering::SeqCst);
         }
+        logs_sender_map.clear();
+        events_sender_map.clear();
         log::warn!(
             "Lost connection to the Ankaios server, attempting to reconnect every {RECONNECT_INTERVAL_MILLIS}ms..."
         );
@@ -619,6 +632,8 @@ impl CommandInterfaceConnection {
             response_sender,
             log_senders_map: SynchronizedSenderMap::default(),
             events_senders_map: SynchronizedSenderMap::default(),
+            stream_epoch: Arc::new(AtomicU64::new(0)),
+            request_epoch: 0,
         }
     }
 
@@ -753,6 +768,7 @@ impl CommandInterfaceConnection {
             self.response_sender.clone(),
             self.log_senders_map.clone(),
             self.events_senders_map.clone(),
+            Arc::clone(&self.stream_epoch),
         )));
     }
 
@@ -879,6 +895,7 @@ impl Connection for CommandInterfaceConnection {
         let maybe_sender = {
             let state_guard = self.state.lock().unwrap_or_else(|_| unreachable!());
             if *state_guard == CommandInterfaceState::Connected {
+                self.request_epoch = self.stream_epoch.load(Ordering::SeqCst);
                 self.writer_ch_sender
                     .lock()
                     .unwrap_or_else(|_| unreachable!())
@@ -906,9 +923,19 @@ impl Connection for CommandInterfaceConnection {
             })
     }
 
-    fn add_log_campaign(&mut self, request_id: String, logs_sender: mpsc::Sender<LogResponse>) {
+    fn add_log_campaign(
+        &mut self,
+        request_id: String,
+        logs_sender: mpsc::Sender<LogResponse>,
+    ) -> Result<(), AnkaiosError> {
         log::trace!("Add log campaign with request id: '{request_id}'");
-        self.log_senders_map.insert(request_id, logs_sender);
+        if self.log_senders_map.insert_if(request_id, logs_sender, || {
+            self.stream_epoch.load(Ordering::SeqCst) == self.request_epoch
+        }) {
+            Ok(())
+        } else {
+            Err(super::campaign_lost_error())
+        }
     }
 
     fn remove_log_campaign(&mut self, request_id: &str) {
@@ -917,9 +944,22 @@ impl Connection for CommandInterfaceConnection {
         }
     }
 
-    fn add_events_campaign(&mut self, request_id: String, events_sender: mpsc::Sender<EventEntry>) {
+    fn add_events_campaign(
+        &mut self,
+        request_id: String,
+        events_sender: mpsc::Sender<EventEntry>,
+    ) -> Result<(), AnkaiosError> {
         log::trace!("Add event campaign with request id: '{request_id}'");
-        self.events_senders_map.insert(request_id, events_sender);
+        if self
+            .events_senders_map
+            .insert_if(request_id, events_sender, || {
+                self.stream_epoch.load(Ordering::SeqCst) == self.request_epoch
+            })
+        {
+            Ok(())
+        } else {
+            Err(super::campaign_lost_error())
+        }
     }
 
     fn remove_events_campaign(&mut self, request_id: &str) {
@@ -939,6 +979,7 @@ impl Connection for CommandInterfaceConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::mpsc;
@@ -1321,7 +1362,9 @@ mod tests {
         let (mut connection, _response_receiver) = generate_test_command_interface_connection();
         let (logs_sender, _logs_receiver) = mpsc::channel(CHANNEL_SIZE);
 
-        connection.add_log_campaign(REQUEST_ID.to_owned(), logs_sender);
+        connection
+            .add_log_campaign(REQUEST_ID.to_owned(), logs_sender)
+            .unwrap();
         assert!(
             connection
                 .log_senders_map
@@ -1347,7 +1390,9 @@ mod tests {
         let (mut connection, _response_receiver) = generate_test_command_interface_connection();
         let (events_sender, _events_receiver) = mpsc::channel(CHANNEL_SIZE);
 
-        connection.add_events_campaign(REQUEST_ID.to_owned(), events_sender);
+        connection
+            .add_events_campaign(REQUEST_ID.to_owned(), events_sender)
+            .unwrap();
         assert!(
             connection
                 .events_senders_map
@@ -1366,6 +1411,108 @@ mod tests {
                 .unwrap()
                 .contains_key(REQUEST_ID)
         );
+    }
+
+    #[tokio::test]
+    async fn utest_command_interface_campaign_registration_rejected_after_stream_lost() {
+        let (mut connection, _response_receiver) = generate_test_command_interface_connection();
+        *connection.state.lock().unwrap() = CommandInterfaceState::Connected;
+        let (writer_sender, _writer_receiver) = mpsc::channel::<ToServer>(1);
+        *connection.writer_ch_sender.lock().unwrap() = Some(writer_sender);
+
+        // The request is written on the current stream, which is then lost.
+        connection
+            .write_request(generate_test_request().to_proto())
+            .await
+            .unwrap();
+        connection.stream_epoch.fetch_add(1, Ordering::SeqCst);
+
+        let (logs_sender, _logs_receiver) = mpsc::channel(CHANNEL_SIZE);
+        assert!(matches!(
+            connection.add_log_campaign(REQUEST_ID.to_owned(), logs_sender),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        let (events_sender, _events_receiver) = mpsc::channel(CHANNEL_SIZE);
+        assert!(matches!(
+            connection.add_events_campaign(REQUEST_ID.to_owned(), events_sender),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        assert!(
+            connection
+                .log_senders_map
+                .senders_map
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            connection
+                .events_senders_map
+                .senders_map
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn utest_run_reader_loop_closes_campaigns_of_lost_stream() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let state = Arc::new(Mutex::new(CommandInterfaceState::Connected));
+        let writer_ch_sender = Arc::new(Mutex::new(None));
+        let stream_epoch = Arc::new(AtomicU64::new(0));
+
+        let mut logs_sender_map = SynchronizedSenderMap::default();
+        let mut events_sender_map = SynchronizedSenderMap::default();
+        let (logs_sender, mut logs_receiver) = mpsc::channel(CHANNEL_SIZE);
+        let (events_sender, mut events_receiver) = mpsc::channel(CHANNEL_SIZE);
+        let log_response = LogResponse::LogEntries(vec![]);
+        logs_sender.try_send(log_response.clone()).unwrap();
+        logs_sender_map.insert(REQUEST_ID.to_owned(), logs_sender);
+        events_sender_map.insert(REQUEST_ID.to_owned(), events_sender);
+
+        let mut mock_transport = MockReaderTransport::new();
+        mock_transport
+            .expect_next_message()
+            .times(1)
+            .return_once(|| Err(tonic::Status::unavailable("connection dropped")));
+        // Keep the reader in the reconnect loop so that only the cleanup is observed.
+        mock_transport
+            .expect_attempt_connect()
+            .returning(|| Err(AnkaiosError::ConnectionError("unreachable".to_owned())));
+
+        let task = tokio::spawn(run_reader_loop(
+            mock_transport,
+            Arc::clone(&state),
+            writer_ch_sender,
+            response_sender,
+            logs_sender_map,
+            events_sender_map,
+            Arc::clone(&stream_epoch),
+        ));
+
+        // The buffered record is still delivered, afterwards the receiver is closed.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), logs_receiver.recv())
+                .await
+                .unwrap(),
+            Some(log_response)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), logs_receiver.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), events_receiver.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(stream_epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(*state.lock().unwrap(), CommandInterfaceState::Reconnecting);
+        task.abort();
     }
 
     #[tokio::test]
@@ -1584,6 +1731,7 @@ mod tests {
             response_sender,
             SynchronizedSenderMap::default(),
             SynchronizedSenderMap::default(),
+            Arc::new(AtomicU64::new(0)),
         ));
 
         let first = tokio::time::timeout(Duration::from_millis(200), response_receiver.recv())
@@ -1625,6 +1773,7 @@ mod tests {
             response_sender,
             SynchronizedSenderMap::default(),
             SynchronizedSenderMap::default(),
+            Arc::new(AtomicU64::new(0)),
         ));
 
         tokio::time::timeout(Duration::from_millis(200), task)

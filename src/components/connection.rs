@@ -38,8 +38,8 @@ pub mod control_interface;
 mod helpers;
 
 pub(crate) use helpers::{
-    RequestId, SynchronizedSenderMap, forward_event_response, forward_log_entries,
-    forward_logs_stop_response,
+    RequestId, SynchronizedSenderMap, campaign_lost_error, forward_event_response,
+    forward_log_entries, forward_logs_stop_response,
 };
 
 /// Version of [Ankaios](https://eclipse-ankaios.github.io/ankaios) that is compatible with this
@@ -65,17 +65,29 @@ pub(crate) trait Connection: Send {
     async fn write_request(&mut self, request: AnkaiosRequest) -> Result<(), AnkaiosError>;
 
     /// Registers a channel to receive log entries for an ongoing log campaign.
-    fn add_log_campaign(&mut self, request_id: RequestId, logs_sender: mpsc::Sender<LogResponse>);
+    ///
+    /// The campaign belongs to the connection the most recent request was written to. If that
+    /// connection was lost in the meantime, the campaign is not registered and an error is
+    /// returned.
+    fn add_log_campaign(
+        &mut self,
+        request_id: RequestId,
+        logs_sender: mpsc::Sender<LogResponse>,
+    ) -> Result<(), AnkaiosError>;
 
     /// Unregisters a log campaign started via [`add_log_campaign`](Connection::add_log_campaign).
     fn remove_log_campaign(&mut self, request_id: &str);
 
     /// Registers a channel to receive events for an ongoing event campaign.
+    ///
+    /// The campaign belongs to the connection the most recent request was written to. If that
+    /// connection was lost in the meantime, the campaign is not registered and an error is
+    /// returned.
     fn add_events_campaign(
         &mut self,
         request_id: RequestId,
         events_sender: mpsc::Sender<EventEntry>,
-    );
+    ) -> Result<(), AnkaiosError>;
 
     /// Unregisters an event campaign started via [`add_events_campaign`](Connection::add_events_campaign).
     fn remove_events_campaign(&mut self, request_id: &str);

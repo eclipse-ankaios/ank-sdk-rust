@@ -58,6 +58,14 @@ pub(crate) const CHANNEL_SIZE: usize = 100;
 /// and responses sent and received over the configured connection (either
 /// Control Interface or Command Interface).
 ///
+/// # Campaigns and connection loss
+///
+/// Log and event campaigns are bound to the connection they were started on. If that connection
+/// is lost (the gRPC stream of the Command Interface or the agent of the Control Interface), the
+/// campaigns are not resumed, even if the connection is re-established. The receiver of an
+/// affected campaign yields the messages that were already buffered and then returns `None`, so
+/// request the logs or register for the events again to continue.
+///
 /// [Ankaios]: https://eclipse-ankaios.github.io/ankaios
 ///
 /// # Examples
@@ -1172,7 +1180,7 @@ impl Ankaios {
     ///
     /// ## Errors
     ///
-    /// - [`AnkaiosError`]::[`ConnectionError`](AnkaiosError::ConnectionError) if not connected;
+    /// - [`AnkaiosError`]::[`ConnectionError`](AnkaiosError::ConnectionError) if not connected or if the connection was lost before the log campaign could be registered;
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
@@ -1197,7 +1205,7 @@ impl Ankaios {
                     accepted_workload_names,
                     logs_receiver,
                 );
-                self.connection.add_log_campaign(request_id, logs_sender);
+                self.connection.add_log_campaign(request_id, logs_sender)?;
                 Ok(log_campaign_response)
             }
             ResponseType::Error(error) => {
@@ -1261,7 +1269,7 @@ impl Ankaios {
     ///
     /// ## Errors
     ///
-    /// - [`AnkaiosError`]::[`ConnectionError`](AnkaiosError::ConnectionError) if not connected;
+    /// - [`AnkaiosError`]::[`ConnectionError`](AnkaiosError::ConnectionError) if not connected or if the connection was lost before the event campaign could be registered;
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
@@ -1291,7 +1299,7 @@ impl Ankaios {
                 });
 
                 self.connection
-                    .add_events_campaign(request_id, events_sender);
+                    .add_events_campaign(request_id, events_sender)?;
                 Ok(events_campaign_response)
             }
             ResponseType::Error(error) => {
@@ -3731,6 +3739,7 @@ mod tests {
                     incoming_logs_sender
                         .try_send(LogResponse::LogEntries(cloned_log_entries))
                         .unwrap();
+                    Ok(())
                 },
             );
 
@@ -3827,6 +3836,55 @@ mod tests {
             log_campaign_response.unwrap_err().to_string(),
             "Ankaios response error: connection interruption"
         );
+    }
+
+    #[tokio::test]
+    async fn itest_request_logs_error_when_connection_lost_before_registration() {
+        let _guard = MOCKALL_SYNC.lock().await;
+
+        let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+
+        let instance_name = WorkloadInstanceName::new(
+            "agent_A".to_owned(),
+            "workload_A".to_owned(),
+            "1234".to_owned(),
+        );
+
+        let mut ci_mock = MockConnection::default();
+        ci_mock
+            .expect_write_request()
+            .times(1)
+            .return_once(move |request: AnkaiosRequest| {
+                request_sender.send(request).unwrap();
+                Ok(())
+            });
+        ci_mock
+            .expect_add_log_campaign()
+            .times(1)
+            .return_once(|_, _| Err(AnkaiosError::ConnectionError("connection lost".to_owned())));
+        ci_mock.expect_disconnect().times(1).returning(|| Ok(()));
+
+        let (mut ank, response_sender) = generate_test_ankaios(ci_mock);
+
+        let logs_request = InputLogsRequest {
+            workload_names: vec![instance_name.clone()],
+            ..Default::default()
+        };
+
+        let method_handle = tokio::spawn(async move { ank.request_logs(logs_request).await });
+
+        let request = request_receiver.await.unwrap();
+
+        let logs_accepted = Response {
+            id: request.request_id.clone(),
+            content: super::ResponseType::LogsRequestAccepted(vec![instance_name.clone()]),
+        };
+        assert!(response_sender.send(logs_accepted).await.is_ok());
+
+        assert!(matches!(
+            method_handle.await.unwrap(),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
     }
 
     #[tokio::test]
@@ -4085,6 +4143,7 @@ mod tests {
                     incoming_events_sender
                         .try_send(cloned_event_entry)
                         .unwrap();
+                    Ok(())
                 },
             );
 

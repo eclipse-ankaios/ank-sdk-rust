@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+use crate::AnkaiosError;
 use crate::components::event_types::EventEntry;
 use crate::components::log_types::{LogEntry, LogResponse};
 use crate::components::workload_state_mod::WorkloadInstanceName;
@@ -27,6 +28,14 @@ use crate::components::workload_state_mod::WorkloadInstanceName;
 /// The ID of a [`Request`](crate::Request), used to match it to its response and, for log/event
 /// campaigns, to the ongoing campaign it belongs to.
 pub(crate) type RequestId = String;
+
+/// The error returned when a campaign cannot be registered because the connection it was
+/// requested on was lost in the meantime.
+pub(crate) fn campaign_lost_error() -> AnkaiosError {
+    AnkaiosError::ConnectionError(
+        "The connection was lost before the campaign could be registered.".to_owned(),
+    )
+}
 
 /// Maps request IDs to the sender half of a channel used to forward messages for an ongoing
 /// log or event campaign. Shared infrastructure for any [`Connection`](super::Connection)
@@ -46,11 +55,42 @@ impl<T> SynchronizedSenderMap<T> {
     /// * `request_id` - The [`RequestId`] of the campaign;
     /// * `sender` - A [`mpsc::Sender<T>`] to forward campaign messages.
     ///
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, request_id: RequestId, sender: mpsc::Sender<T>) {
         self.senders_map
             .lock()
             .unwrap_or_else(|_| unreachable!())
             .insert(request_id, sender);
+    }
+
+    /// Inserts a new sender only if `is_valid` returns `true`. The check and the insertion happen
+    /// under the same lock, so a concurrent [`clear`](SynchronizedSenderMap::clear) cannot slip
+    /// in between them.
+    ///
+    /// ## Returns
+    ///
+    /// `true` if the sender was inserted.
+    pub(crate) fn insert_if(
+        &mut self,
+        request_id: RequestId,
+        sender: mpsc::Sender<T>,
+        is_valid: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut senders = self.senders_map.lock().unwrap_or_else(|_| unreachable!());
+        if !is_valid() {
+            return false;
+        }
+        senders.insert(request_id, sender);
+        true
+    }
+
+    /// Removes all senders. The receivers observe the closed channel after draining the
+    /// messages already buffered.
+    pub(crate) fn clear(&mut self) {
+        self.senders_map
+            .lock()
+            .unwrap_or_else(|_| unreachable!())
+            .clear();
     }
 
     /// Removes a sender by its request ID.

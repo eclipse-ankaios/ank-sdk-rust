@@ -20,7 +20,10 @@
 use prost::{Message, encoding::decode_varint};
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::{
     fs::metadata,
@@ -90,6 +93,11 @@ pub struct ControlInterfaceConnection {
     log_senders_map: SynchronizedSenderMap<LogResponse>,
     /// Request ID to events sender mapping
     events_senders_map: SynchronizedSenderMap<EventEntry>,
+    /// Incremented every time the agent is lost. Campaigns are bound to the agent session their
+    /// request was written to, as they are not resumed after the agent reconnects.
+    agent_epoch: Arc<AtomicU64>,
+    /// The [`agent_epoch`](Self::agent_epoch) at the time of the last written request.
+    request_epoch: u64,
 }
 
 /// Helper function that reads varint data from the input pipe.
@@ -156,7 +164,49 @@ impl ControlInterfaceConnection {
             writer_ch_sender: None,
             log_senders_map: SynchronizedSenderMap::default(),
             events_senders_map: SynchronizedSenderMap::default(),
+            agent_epoch: Arc::new(AtomicU64::new(0)),
+            request_epoch: 0,
         }
+    }
+
+    /// Handles the loss of the agent: if the connection was established, moves to
+    /// [`ControlInterfaceState::AgentDisconnected`] and closes all campaigns, as they are not
+    /// resumed once the agent is back. The receivers still get the already buffered messages,
+    /// then `None`.
+    ///
+    /// ## Arguments
+    ///
+    /// * `state` - A reference to the current state;
+    /// * `agent_epoch` - The counter of agent losses;
+    /// * `logs_sender_map` - The log campaigns to close;
+    /// * `events_sender_map` - The event campaigns to close.
+    ///
+    /// ## Returns
+    ///
+    /// `true` if the connection was established and is now marked as disconnected.
+    fn handle_agent_lost(
+        state: &Arc<Mutex<ControlInterfaceState>>,
+        agent_epoch: &AtomicU64,
+        logs_sender_map: &mut SynchronizedSenderMap<LogResponse>,
+        events_sender_map: &mut SynchronizedSenderMap<EventEntry>,
+    ) -> bool {
+        {
+            let mut state_guard = state.lock().unwrap_or_else(|_| unreachable!());
+            if *state_guard != ControlInterfaceState::Connected {
+                return false;
+            }
+            *state_guard = ControlInterfaceState::AgentDisconnected;
+            // Bumping the epoch first rejects late registrations, then dropping the senders
+            // closes the receivers.
+            agent_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        log::info!(
+            "State changed: {:?}",
+            ControlInterfaceState::AgentDisconnected
+        );
+        logs_sender_map.clear();
+        events_sender_map.clear();
+        true
     }
 
     /// Changes the state of the control interface connection.
@@ -210,6 +260,9 @@ impl ControlInterfaceConnection {
             .to_path_buf()
             .join(ANKAIOS_OUTPUT_FIFO_PATH);
         let state_clone = Arc::<Mutex<ControlInterfaceState>>::clone(&self.state);
+        let agent_epoch = Arc::clone(&self.agent_epoch);
+        let mut logs_sender_shared_map = self.log_senders_map.clone();
+        let mut event_sender_shared_map = self.events_senders_map.clone();
         self.writer_thread_handler = Some(spawn(async move {
             const AGENT_RECONNECT_INTERVAL: u64 = 1;
             let sender = pipe::OpenOptions::new()
@@ -229,10 +282,11 @@ impl ControlInterfaceConnection {
                     });
                 if let Err(err) = output_file.flush().await {
                     if err.kind() == ErrorKind::BrokenPipe {
-                        ControlInterfaceConnection::change_state_if(
+                        ControlInterfaceConnection::handle_agent_lost(
                             &state_clone,
-                            ControlInterfaceState::Connected,
-                            ControlInterfaceState::AgentDisconnected,
+                            &agent_epoch,
+                            &mut logs_sender_shared_map,
+                            &mut event_sender_shared_map,
                         );
                         log::warn!("Waiting for the agent..");
                         sleep(Duration::from_secs(AGENT_RECONNECT_INTERVAL)).await;
@@ -270,6 +324,7 @@ impl ControlInterfaceConnection {
             .unwrap_or_else(|| unreachable!())
             .clone();
         let state_clone = Arc::<Mutex<ControlInterfaceState>>::clone(&self.state);
+        let agent_epoch = Arc::clone(&self.agent_epoch);
         let mut logs_sender_shared_map = self.log_senders_map.clone();
         let mut event_sender_shared_map = self.events_senders_map.clone();
         self.read_thread_handler = Some(spawn(async move {
@@ -326,10 +381,11 @@ impl ControlInterfaceConnection {
                         }
                     }
                     Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
-                        if Self::change_state_if(
+                        if Self::handle_agent_lost(
                             &state_clone,
-                            ControlInterfaceState::Connected,
-                            ControlInterfaceState::AgentDisconnected,
+                            &agent_epoch,
+                            &mut logs_sender_shared_map,
+                            &mut event_sender_shared_map,
                         ) {
                             Self::send_initial_hello(&writer_ch_sender_clone).await;
                         }
@@ -522,12 +578,16 @@ impl Connection for ControlInterfaceConnection {
     }
 
     async fn write_request(&mut self, request: AnkaiosRequest) -> Result<(), AnkaiosError> {
-        if *self.state.lock().unwrap_or_else(|_| unreachable!()) != ControlInterfaceState::Connected
         {
-            log::error!("Could not write to pipe, not connected.");
-            return Err(AnkaiosError::ConnectionError(
-                "Could not write to pipe, not connected.".to_owned(),
-            ));
+            let state_guard = self.state.lock().unwrap_or_else(|_| unreachable!());
+            if *state_guard != ControlInterfaceState::Connected {
+                log::error!("Could not write to pipe, not connected.");
+                return Err(AnkaiosError::ConnectionError(
+                    "Could not write to pipe, not connected.".to_owned(),
+                ));
+            }
+            // Read under the state lock: the epoch only changes together with the state.
+            self.request_epoch = self.agent_epoch.load(Ordering::SeqCst);
         }
         let message = ToAnkaios {
             to_ankaios_enum: Some(ToAnkaiosEnum::Request(request)),
@@ -540,10 +600,20 @@ impl Connection for ControlInterfaceConnection {
         Ok(())
     }
 
-    fn add_log_campaign(&mut self, request_id: String, logs_sender: mpsc::Sender<LogResponse>) {
+    fn add_log_campaign(
+        &mut self,
+        request_id: String,
+        logs_sender: mpsc::Sender<LogResponse>,
+    ) -> Result<(), AnkaiosError> {
         log::trace!("Add log campaign with request id: '{request_id}'");
 
-        self.log_senders_map.insert(request_id, logs_sender);
+        if self.log_senders_map.insert_if(request_id, logs_sender, || {
+            self.agent_epoch.load(Ordering::SeqCst) == self.request_epoch
+        }) {
+            Ok(())
+        } else {
+            Err(super::campaign_lost_error())
+        }
     }
 
     fn remove_log_campaign(&mut self, request_id: &str) {
@@ -552,10 +622,23 @@ impl Connection for ControlInterfaceConnection {
         }
     }
 
-    fn add_events_campaign(&mut self, request_id: String, events_sender: mpsc::Sender<EventEntry>) {
+    fn add_events_campaign(
+        &mut self,
+        request_id: String,
+        events_sender: mpsc::Sender<EventEntry>,
+    ) -> Result<(), AnkaiosError> {
         log::trace!("Add event campaign with request id: '{request_id}'");
 
-        self.events_senders_map.insert(request_id, events_sender);
+        if self
+            .events_senders_map
+            .insert_if(request_id, events_sender, || {
+                self.agent_epoch.load(Ordering::SeqCst) == self.request_epoch
+            })
+        {
+            Ok(())
+        } else {
+            Err(super::campaign_lost_error())
+        }
     }
 
     fn remove_events_campaign(&mut self, request_id: &str) {
@@ -1359,12 +1442,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn utest_control_interface_agent_lost_closes_campaigns() {
+        let (response_sender, _) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        ci.state
+            .lock()
+            .unwrap()
+            .clone_from(&ControlInterfaceState::Connected);
+
+        let (logs_sender, mut logs_receiver) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
+        let (events_sender, mut events_receiver) = mpsc::channel::<EventEntry>(CHANNEL_SIZE);
+        let buffered = LogResponse::LogEntries(vec![]);
+        logs_sender.try_send(buffered.clone()).unwrap();
+        ci.log_senders_map
+            .insert(REQUEST_ID_1.to_owned(), logs_sender);
+        ci.events_senders_map
+            .insert(REQUEST_ID_1.to_owned(), events_sender);
+
+        assert!(ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+        ));
+        assert_eq!(get_state(&ci), ControlInterfaceState::AgentDisconnected);
+
+        assert_eq!(logs_receiver.recv().await, Some(buffered));
+        assert_eq!(logs_receiver.recv().await, None);
+        assert_eq!(events_receiver.recv().await, None);
+
+        // Already disconnected, nothing happens a second time.
+        assert!(!ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+        ));
+    }
+
+    #[tokio::test]
+    async fn utest_control_interface_campaign_registration_rejected_after_agent_lost() {
+        let (response_sender, _) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        let (writer_sender, _writer_receiver) = mpsc::channel::<ToAnkaios>(CHANNEL_SIZE);
+        ci.writer_ch_sender = Some(writer_sender);
+        ci.state
+            .lock()
+            .unwrap()
+            .clone_from(&ControlInterfaceState::Connected);
+
+        // The request is written, then the agent is lost before the campaign is registered.
+        ci.write_request(generate_test_request().to_proto())
+            .await
+            .unwrap();
+        assert!(ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+        ));
+
+        let (logs_sender, _logs_receiver) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
+        assert!(matches!(
+            ci.add_log_campaign(REQUEST_ID_1.to_owned(), logs_sender),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        let (events_sender, _events_receiver) = mpsc::channel::<EventEntry>(CHANNEL_SIZE);
+        assert!(matches!(
+            ci.add_events_campaign(REQUEST_ID_1.to_owned(), events_sender),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        assert!(ci.log_senders_map.senders_map.lock().unwrap().is_empty());
+        assert!(ci.events_senders_map.senders_map.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn utest_control_interface_add_log_campaign() {
         let (response_sender, _) = mpsc::channel::<Response>(CHANNEL_SIZE);
         let mut ci = ControlInterfaceConnection::new(response_sender);
 
         let (logs_sender_1, _) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
-        ci.add_log_campaign(REQUEST_ID_1.to_owned(), logs_sender_1);
+        ci.add_log_campaign(REQUEST_ID_1.to_owned(), logs_sender_1)
+            .unwrap();
 
         {
             let map_guard = ci.log_senders_map.senders_map.lock().unwrap();
@@ -1373,7 +1532,8 @@ mod tests {
         }
 
         let (logs_sender_2, _) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
-        ci.add_log_campaign(REQUEST_ID_2.to_owned(), logs_sender_2);
+        ci.add_log_campaign(REQUEST_ID_2.to_owned(), logs_sender_2)
+            .unwrap();
 
         {
             let map_guard = ci.log_senders_map.senders_map.lock().unwrap();
@@ -1427,7 +1587,8 @@ mod tests {
         let mut ci = ControlInterfaceConnection::new(response_sender);
 
         let (events_sender_1, _) = mpsc::channel::<EventEntry>(CHANNEL_SIZE);
-        ci.add_events_campaign(REQUEST_ID_1.to_owned(), events_sender_1);
+        ci.add_events_campaign(REQUEST_ID_1.to_owned(), events_sender_1)
+            .unwrap();
 
         {
             let map_guard = ci.events_senders_map.senders_map.lock().unwrap();
@@ -1436,7 +1597,8 @@ mod tests {
         }
 
         let (events_sender_2, _) = mpsc::channel::<EventEntry>(CHANNEL_SIZE);
-        ci.add_events_campaign(REQUEST_ID_2.to_owned(), events_sender_2);
+        ci.add_events_campaign(REQUEST_ID_2.to_owned(), events_sender_2)
+            .unwrap();
 
         {
             let map_guard = ci.events_senders_map.senders_map.lock().unwrap();
