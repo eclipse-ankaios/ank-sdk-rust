@@ -607,13 +607,12 @@ impl Connection for ControlInterfaceConnection {
     ) -> Result<(), AnkaiosError> {
         log::trace!("Add log campaign with request id: '{request_id}'");
 
-        if self.log_senders_map.insert_if(request_id, logs_sender, || {
-            self.agent_epoch.load(Ordering::SeqCst) == self.request_epoch
-        }) {
-            Ok(())
-        } else {
-            Err(super::campaign_lost_error())
-        }
+        self.log_senders_map.register(
+            request_id,
+            logs_sender,
+            &self.agent_epoch,
+            self.request_epoch,
+        )
     }
 
     fn remove_log_campaign(&mut self, request_id: &str) {
@@ -629,16 +628,12 @@ impl Connection for ControlInterfaceConnection {
     ) -> Result<(), AnkaiosError> {
         log::trace!("Add event campaign with request id: '{request_id}'");
 
-        if self
-            .events_senders_map
-            .insert_if(request_id, events_sender, || {
-                self.agent_epoch.load(Ordering::SeqCst) == self.request_epoch
-            })
-        {
-            Ok(())
-        } else {
-            Err(super::campaign_lost_error())
-        }
+        self.events_senders_map.register(
+            request_id,
+            events_sender,
+            &self.agent_epoch,
+            self.request_epoch,
+        )
     }
 
     fn remove_events_campaign(&mut self, request_id: &str) {

@@ -38,8 +38,8 @@ pub mod control_interface;
 mod helpers;
 
 pub(crate) use helpers::{
-    RequestId, SynchronizedSenderMap, campaign_lost_error, forward_event_response,
-    forward_log_entries, forward_logs_stop_response,
+    RequestId, SynchronizedSenderMap, forward_event_response, forward_log_entries,
+    forward_logs_stop_response,
 };
 
 /// Version of [Ankaios](https://eclipse-ankaios.github.io/ankaios) that is compatible with this

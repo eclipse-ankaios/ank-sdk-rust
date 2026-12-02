@@ -17,6 +17,7 @@
 //! to dispatch log/event campaign messages to their receiver.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -28,14 +29,6 @@ use crate::components::workload_state_mod::WorkloadInstanceName;
 /// The ID of a [`Request`](crate::Request), used to match it to its response and, for log/event
 /// campaigns, to the ongoing campaign it belongs to.
 pub(crate) type RequestId = String;
-
-/// The error returned when a campaign cannot be registered because the connection it was
-/// requested on was lost in the meantime.
-pub(crate) fn campaign_lost_error() -> AnkaiosError {
-    AnkaiosError::ConnectionError(
-        "The connection was lost before the campaign could be registered.".to_owned(),
-    )
-}
 
 /// Maps request IDs to the sender half of a channel used to forward messages for an ongoing
 /// log or event campaign. Shared infrastructure for any [`Connection`](super::Connection)
@@ -63,25 +56,29 @@ impl<T> SynchronizedSenderMap<T> {
             .insert(request_id, sender);
     }
 
-    /// Inserts a new sender only if `is_valid` returns `true`. The check and the insertion happen
-    /// under the same lock, so a concurrent [`clear`](SynchronizedSenderMap::clear) cannot slip
-    /// in between them.
+    /// Registers a new campaign sender, unless the connection epoch moved on from
+    /// `request_epoch`, meaning the connection the request was sent on has been lost. The check
+    /// and the insertion happen under the same lock, so a concurrent
+    /// [`clear`](SynchronizedSenderMap::clear) cannot slip in between them.
     ///
-    /// ## Returns
+    /// ## Errors
     ///
-    /// `true` if the sender was inserted.
-    pub(crate) fn insert_if(
+    /// - [`AnkaiosError::ConnectionError`] if the connection was lost in the meantime.
+    pub(crate) fn register(
         &mut self,
         request_id: RequestId,
         sender: mpsc::Sender<T>,
-        is_valid: impl FnOnce() -> bool,
-    ) -> bool {
+        current_epoch: &AtomicU64,
+        request_epoch: u64,
+    ) -> Result<(), AnkaiosError> {
         let mut senders = self.senders_map.lock().unwrap_or_else(|_| unreachable!());
-        if !is_valid() {
-            return false;
+        if current_epoch.load(Ordering::SeqCst) != request_epoch {
+            return Err(AnkaiosError::ConnectionError(
+                "The connection was lost before the campaign could be registered.".to_owned(),
+            ));
         }
         senders.insert(request_id, sender);
-        true
+        Ok(())
     }
 
     /// Removes all senders. The receivers observe the closed channel after draining the
@@ -240,17 +237,40 @@ pub(crate) async fn forward_event_response(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use tokio::sync::mpsc;
 
     use super::{
         SynchronizedSenderMap, forward_event_response, forward_log_entries,
         forward_logs_stop_response,
     };
+    use crate::AnkaiosError;
     use crate::components::event_types::EventEntry;
     use crate::components::log_types::LogResponse;
     use crate::components::workload_state_mod::WorkloadInstanceName;
 
     const REQUEST_ID: &str = "request_id_1";
+
+    #[test]
+    fn utest_synchronized_sender_map_register_rejects_changed_epoch() {
+        let mut map = SynchronizedSenderMap::<LogResponse>::default();
+        let epoch = AtomicU64::new(3);
+        let (sender, _receiver) = mpsc::channel(1);
+
+        assert!(
+            map.register(REQUEST_ID.to_owned(), sender.clone(), &epoch, 3)
+                .is_ok()
+        );
+        assert!(map.remove(REQUEST_ID).is_some());
+
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(matches!(
+            map.register(REQUEST_ID.to_owned(), sender, &epoch, 3),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        assert!(map.remove(REQUEST_ID).is_none());
+    }
 
     // A dropped receiver makes the forwarding send() fail; these tests only check that the
     // failure is swallowed (logged) instead of panicking.
