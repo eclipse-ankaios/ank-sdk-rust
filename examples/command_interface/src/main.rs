@@ -16,6 +16,7 @@ mod basic_test;
 mod common;
 mod connection_lifecycle_test;
 mod logs_events_test;
+mod reconnect_test;
 
 #[tokio::main]
 async fn main() {
@@ -33,13 +34,14 @@ async fn main() {
     match example.as_str() {
         "basic_test" => basic_test::run(&server_url, &agent_name).await,
         "logs_events_test" => logs_events_test::run(&server_url, &agent_name).await,
+        "reconnect_test" => reconnect_test::run(&server_url, &agent_name).await,
         "connection_lifecycle_test" => {
             connection_lifecycle_test::run(&server_url, &agent_name).await;
         }
         _ => {
             eprintln!(
                 "Usage: test_app <example> [server_url] [agent_name]\n\n\
-                 Examples:\n  basic_test\n  logs_events_test\n  connection_lifecycle_test"
+                 Examples:\n  basic_test\n  logs_events_test\n  reconnect_test\n  connection_lifecycle_test"
             );
             std::process::exit(2);
         }
