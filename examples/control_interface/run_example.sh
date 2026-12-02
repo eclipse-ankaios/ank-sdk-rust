@@ -62,7 +62,9 @@ if [[ ! -f ${ANK_BIN_DIR}/ank-server || ! -f ${ANK_BIN_DIR}/ank-agent ]]; then
 fi
 
 echo Build Ankaios Rust SDK example ... "${@:2}"
-podman build "${@:2}" -t app:0.1 -f app/Dockerfile ${SCRIPT_DIR}/..
+# Build context must be repository root so Dockerfile can COPY from examples/control_interface/
+REPO_ROOT=$(cd ${SCRIPT_DIR}/../.. && pwd)
+podman build "${@:2}" -t app:0.1 -f ${SCRIPT_DIR}/app/Dockerfile ${REPO_ROOT}
 echo done.
 
 if pgrep -x "ank-server" >/dev/null
