@@ -66,6 +66,11 @@ pub(crate) const CHANNEL_SIZE: usize = 100;
 /// affected campaign yields the messages that were already buffered and then returns `None`, so
 /// request the logs or register for the events again to continue.
 ///
+/// A request that was sent but not yet answered when the connection is lost fails right away
+/// with an [`AnkaiosError::RequestOutcomeUnknown`]. The request is never replayed and [Ankaios]
+/// may already have applied it, so check the current state before deciding whether to retry. If
+/// the reply was received before the connection was lost, the call returns it normally.
+///
 /// [Ankaios]: https://eclipse-ankaios.github.io/ankaios
 ///
 /// # Examples
@@ -377,7 +382,8 @@ impl Ankaios {
     ///
     /// - [`AnkaiosError`]::[`ConnectionError`](AnkaiosError::ConnectionError) if not connected;
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     async fn send_request(
         &mut self,
         request: impl Request + 'static,
@@ -392,6 +398,13 @@ impl Ankaios {
                         return Err(AnkaiosError::ConnectionClosedError(reason));
                     }
                     if response.get_request_id() == request_id {
+                        if response.content == ResponseType::ConnectionInterrupted {
+                            log::error!("Connection interrupted while waiting for the response.");
+                            return Err(AnkaiosError::RequestOutcomeUnknown(
+                                "the connection was interrupted before the reply was received"
+                                    .to_owned(),
+                            ));
+                        }
                         return Ok(response);
                     }
                     log::warn!("Received response with wrong id.");
@@ -426,7 +439,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn apply_manifest(
         &mut self,
         manifest: Manifest,
@@ -476,7 +490,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn delete_manifest(
         &mut self,
         manifest: Manifest,
@@ -526,7 +541,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn apply_workload(
         &mut self,
         workload: Workload,
@@ -583,7 +599,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_workload(
         &mut self,
         workload_name: String,
@@ -610,7 +627,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn delete_workload(
         &mut self,
         workload_name: String,
@@ -662,7 +680,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn update_configs(
         &mut self,
         configs: HashMap<String, serde_yaml::Value>,
@@ -716,7 +735,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn add_config(
         &mut self,
         name: String,
@@ -767,7 +787,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_configs(
         &mut self,
     ) -> Result<HashMap<String, serde_yaml::Value>, AnkaiosError> {
@@ -791,7 +812,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_config(
         &mut self,
         name: String,
@@ -810,7 +832,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn delete_all_configs(&mut self) -> Result<(), AnkaiosError> {
         // Create request
         let request =
@@ -849,7 +872,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn delete_config(&mut self, name: String) -> Result<(), AnkaiosError> {
         // Create request
         let request = UpdateStateRequest::new(
@@ -894,7 +918,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_state(
         &mut self,
         field_masks: Vec<String>,
@@ -933,7 +958,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn set_agent_tags(
         &mut self,
         agent_name: String,
@@ -982,7 +1008,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_agents(&mut self) -> Result<HashMap<String, AgentAttributes>, AnkaiosError> {
         let complete_state = self.get_state(vec![AGENTS_PREFIX.to_owned()]).await?;
         Ok(complete_state.get_agents())
@@ -1000,7 +1027,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_agent(&mut self, agent_name: String) -> Result<AgentAttributes, AnkaiosError> {
         let agents = self
             .get_state(vec![format!("{AGENTS_PREFIX}.{agent_name}")])
@@ -1024,7 +1052,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_workload_states(&mut self) -> Result<WorkloadStateCollection, AnkaiosError> {
         let complete_state = self
             .get_state(vec![WORKLOAD_STATES_PREFIX.to_owned()])
@@ -1048,7 +1077,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_execution_state_for_instance_name(
         &mut self,
         instance_name: &WorkloadInstanceName,
@@ -1081,7 +1111,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_workload_states_on_agent(
         &mut self,
         agent_name: String,
@@ -1108,7 +1139,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn get_workload_states_for_name(
         &mut self,
         workload_name: String,
@@ -1138,7 +1170,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn wait_for_workload_to_reach_state(
         &mut self,
         instance_name: WorkloadInstanceName,
@@ -1184,7 +1217,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn request_logs(
         &mut self,
         logs_request: LogsRequest,
@@ -1233,7 +1267,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn stop_receiving_logs(
         &mut self,
         log_campaign_response: LogCampaignResponse,
@@ -1273,7 +1308,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn register_event(
         &mut self,
         field_masks: Vec<String>,
@@ -1327,7 +1363,8 @@ impl Ankaios {
     /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response or waiting for the state to be reached.
     /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
     /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
-    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed;
+    /// - [`AnkaiosError`]::[`RequestOutcomeUnknown`](AnkaiosError::RequestOutcomeUnknown) if the connection was interrupted before the reply was received.
     pub async fn unregister_event(
         &mut self,
         events_campaign_response: EventsCampaignResponse,
@@ -1630,6 +1667,43 @@ mod tests {
         let state = method_handle.await.unwrap().unwrap();
 
         assert_eq!(state.get_api_version(), complete_state.get_api_version());
+    }
+
+    #[tokio::test]
+    async fn itest_send_request_outcome_unknown_when_connection_interrupted() {
+        let _guard = MOCKALL_SYNC.lock().await;
+
+        let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+
+        let mut ci_mock = MockConnection::default();
+        ci_mock
+            .expect_write_request()
+            .times(1)
+            .return_once(move |request: AnkaiosRequest| {
+                request_sender.send(request).unwrap();
+                Ok(())
+            });
+        ci_mock.expect_disconnect().times(1).returning(|| Ok(()));
+
+        let (mut ank, response_sender) = generate_test_ankaios(ci_mock);
+        let method_handle = tokio::spawn(async move { ank.get_state(Vec::default()).await });
+        let request = request_receiver.await.unwrap();
+
+        // A notification for another request is ignored, the one for this request fails the call.
+        for id in ["another_request".to_owned(), request.request_id] {
+            response_sender
+                .send(Response {
+                    content: super::ResponseType::ConnectionInterrupted,
+                    id,
+                })
+                .await
+                .unwrap();
+        }
+
+        assert!(matches!(
+            method_handle.await.unwrap(),
+            Err(AnkaiosError::RequestOutcomeUnknown(_))
+        ));
     }
 
     #[tokio::test]

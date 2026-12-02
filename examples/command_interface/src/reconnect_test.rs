@@ -12,10 +12,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ankaios_sdk::{Ankaios, LogResponse, LogsRequest, Workload};
+use ankaios_sdk::{Ankaios, AnkaiosError, LogResponse, LogsRequest, Workload};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
@@ -24,10 +26,12 @@ use crate::common::grpc_config;
 
 /// A TCP proxy in front of the Ankaios server, which allows to interrupt the connections of the
 /// SDK on demand while the server keeps running. New connections are accepted all the time, so
-/// the SDK can reconnect afterwards.
+/// the SDK can reconnect afterwards. It can also hold back the server's answers, so a request
+/// stays unanswered until the connection is interrupted.
 struct InterruptibleProxy {
     address: String,
     connections: Arc<Mutex<Vec<AbortHandle>>>,
+    hold_answers: Arc<AtomicBool>,
 }
 
 impl InterruptibleProxy {
@@ -38,13 +42,33 @@ impl InterruptibleProxy {
         let address = listener.local_addr().expect("No proxy address").to_string();
         let connections = Arc::new(Mutex::new(Vec::<AbortHandle>::new()));
 
+        let hold_answers = Arc::new(AtomicBool::new(false));
+
         let tracked_connections = Arc::clone(&connections);
+        let held_answers = Arc::clone(&hold_answers);
         tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
+            while let Ok((client, _)) = listener.accept().await {
                 let server_address = server_address.clone();
+                let hold_answers = Arc::clone(&held_answers);
                 let handle = tokio::spawn(async move {
-                    if let Ok(mut server) = TcpStream::connect(server_address).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    if let Ok(server) = TcpStream::connect(server_address).await {
+                        let (mut client_read, mut client_write) = client.into_split();
+                        let (mut server_read, mut server_write) = server.into_split();
+                        let to_server = tokio::io::copy(&mut client_read, &mut server_write);
+                        let to_client = async {
+                            let mut buffer = [0u8; 8192];
+                            loop {
+                                let read = server_read.read(&mut buffer).await?;
+                                if read == 0 {
+                                    return std::io::Result::Ok(());
+                                }
+                                while hold_answers.load(Ordering::SeqCst) {
+                                    sleep(Duration::from_millis(50)).await;
+                                }
+                                client_write.write_all(&buffer[..read]).await?;
+                            }
+                        };
+                        let _ = tokio::join!(to_server, to_client);
                     }
                 })
                 .abort_handle();
@@ -55,7 +79,12 @@ impl InterruptibleProxy {
         Self {
             address,
             connections,
+            hold_answers,
         }
+    }
+
+    fn set_hold_answers(&self, hold: bool) {
+        self.hold_answers.store(hold, Ordering::SeqCst);
     }
 
     /// Drops all the connections that go through the proxy.
@@ -164,6 +193,35 @@ pub async fn run(server_url: &str, agent_name: &str) {
     assert!(state.is_some(), "get_state did not succeed after reconnect");
     println!("[ok] requests work after the reconnect");
 
+    // A request whose answer is lost with the connection must fail right away and tell that its
+    // outcome is unknown, instead of waiting for the timeout.
+    proxy.set_hold_answers(true);
+    let started = Instant::now();
+    let (result, ()) = tokio::join!(ank.get_state(vec!["workloadStates".to_owned()]), async {
+        sleep(Duration::from_millis(500)).await;
+        proxy.interrupt();
+    });
+    proxy.set_hold_answers(false);
+    assert!(
+        matches!(result, Err(AnkaiosError::RequestOutcomeUnknown(_))),
+        "Expected RequestOutcomeUnknown, got {result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "The request waited for its timeout"
+    );
+    println!("[ok] the unanswered request failed with an unknown outcome");
+
+    let mut state = None;
+    for _ in 0..20 {
+        if let Ok(complete_state) = ank.get_state(vec!["workloadStates".to_owned()]).await {
+            state = Some(complete_state);
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(state.is_some(), "get_state did not succeed after reconnect");
+
     // New campaigns can be started on the new connection.
     let mut new_log_campaign = ank
         .request_logs(LogsRequest {
@@ -173,9 +231,12 @@ pub async fn run(server_url: &str, agent_name: &str) {
         })
         .await
         .expect("Failed to request logs after the reconnect");
-    let entry = timeout(Duration::from_secs(10), new_log_campaign.logs_receiver.recv())
-        .await
-        .expect("No log received after the reconnect");
+    let entry = timeout(
+        Duration::from_secs(10),
+        new_log_campaign.logs_receiver.recv(),
+    )
+    .await
+    .expect("No log received after the reconnect");
     assert!(
         matches!(entry, Some(LogResponse::LogEntries(_))),
         "Expected log entries, got {entry:?}"

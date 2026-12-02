@@ -36,11 +36,13 @@ pub mod command_interface;
 #[cfg(feature = "control_interface")]
 pub mod control_interface;
 mod helpers;
+mod pending_request;
 
 pub(crate) use helpers::{
     RequestId, SynchronizedSenderMap, forward_event_response, forward_log_entries,
     forward_logs_stop_response,
 };
+pub(crate) use pending_request::PendingRequest;
 
 /// Version of [Ankaios](https://eclipse-ankaios.github.io/ankaios) that is compatible with this
 /// SDK, sent as part of every connection handshake (control interface or command interface),

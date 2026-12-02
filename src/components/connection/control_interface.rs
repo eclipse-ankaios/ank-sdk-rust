@@ -35,7 +35,9 @@ use tokio::{
     time::{Duration, sleep, timeout as tokio_timeout},
 };
 
-use crate::components::connection::{ANKAIOS_VERSION, Connection, SynchronizedSenderMap};
+use crate::components::connection::{
+    ANKAIOS_VERSION, Connection, PendingRequest, SynchronizedSenderMap,
+};
 use crate::components::event_types::EventEntry;
 use crate::components::log_types::LogResponse;
 use crate::components::response::{Response, ResponseType};
@@ -98,6 +100,8 @@ pub struct ControlInterfaceConnection {
     agent_epoch: Arc<AtomicU64>,
     /// The [`agent_epoch`](Self::agent_epoch) at the time of the last written request.
     request_epoch: u64,
+    /// The request awaiting its reply, to notify the caller if the agent is lost meanwhile.
+    pending_request: PendingRequest,
 }
 
 /// Helper function that reads varint data from the input pipe.
@@ -166,29 +170,34 @@ impl ControlInterfaceConnection {
             events_senders_map: SynchronizedSenderMap::default(),
             agent_epoch: Arc::new(AtomicU64::new(0)),
             request_epoch: 0,
+            pending_request: PendingRequest::default(),
         }
     }
 
     /// Handles the loss of the agent: if the connection was established, moves to
     /// [`ControlInterfaceState::AgentDisconnected`] and closes all campaigns, as they are not
     /// resumed once the agent is back. The receivers still get the already buffered messages,
-    /// then `None`.
+    /// then `None`. The caller waiting for the reply of a pending request is notified as well.
     ///
     /// ## Arguments
     ///
     /// * `state` - A reference to the current state;
     /// * `agent_epoch` - The counter of agent losses;
     /// * `logs_sender_map` - The log campaigns to close;
-    /// * `events_sender_map` - The event campaigns to close.
+    /// * `events_sender_map` - The event campaigns to close;
+    /// * `pending_request` - The request awaiting its reply;
+    /// * `response_sender` - A [`mpsc::Sender<Response>`] to notify the caller of the pending request.
     ///
     /// ## Returns
     ///
     /// `true` if the connection was established and is now marked as disconnected.
-    fn handle_agent_lost(
+    async fn handle_agent_lost(
         state: &Arc<Mutex<ControlInterfaceState>>,
         agent_epoch: &AtomicU64,
         logs_sender_map: &mut SynchronizedSenderMap<LogResponse>,
         events_sender_map: &mut SynchronizedSenderMap<EventEntry>,
+        pending_request: &PendingRequest,
+        response_sender: &mpsc::Sender<Response>,
     ) -> bool {
         {
             let mut state_guard = state.lock().unwrap_or_else(|_| unreachable!());
@@ -206,6 +215,8 @@ impl ControlInterfaceConnection {
         );
         logs_sender_map.clear();
         events_sender_map.clear();
+        // Queued after the replies already received, so a reply that made it is not lost.
+        pending_request.notify_interrupted(response_sender).await;
         true
     }
 
@@ -261,6 +272,8 @@ impl ControlInterfaceConnection {
             .join(ANKAIOS_OUTPUT_FIFO_PATH);
         let state_clone = Arc::<Mutex<ControlInterfaceState>>::clone(&self.state);
         let agent_epoch = Arc::clone(&self.agent_epoch);
+        let pending_request = self.pending_request.clone();
+        let response_sender = self.response_sender.clone();
         let mut logs_sender_shared_map = self.log_senders_map.clone();
         let mut event_sender_shared_map = self.events_senders_map.clone();
         self.writer_thread_handler = Some(spawn(async move {
@@ -287,7 +300,10 @@ impl ControlInterfaceConnection {
                             &agent_epoch,
                             &mut logs_sender_shared_map,
                             &mut event_sender_shared_map,
-                        );
+                            &pending_request,
+                            &response_sender,
+                        )
+                        .await;
                         log::warn!("Waiting for the agent..");
                         sleep(Duration::from_secs(AGENT_RECONNECT_INTERVAL)).await;
                         ControlInterfaceConnection::send_initial_hello(&writer_ch_sender).await;
@@ -325,6 +341,7 @@ impl ControlInterfaceConnection {
             .clone();
         let state_clone = Arc::<Mutex<ControlInterfaceState>>::clone(&self.state);
         let agent_epoch = Arc::clone(&self.agent_epoch);
+        let pending_request = self.pending_request.clone();
         let mut logs_sender_shared_map = self.log_senders_map.clone();
         let mut event_sender_shared_map = self.events_senders_map.clone();
         self.read_thread_handler = Some(spawn(async move {
@@ -351,6 +368,7 @@ impl ControlInterfaceConnection {
                         match decoded_response {
                             Ok(from_ankaios) => {
                                 let received_response = Response::new(from_ankaios);
+                                pending_request.clear_if(&received_response.id);
                                 let con_closed_reason: Option<String> =
                                     match &received_response.content {
                                         ResponseType::ConnectionClosedReason(reason) => {
@@ -386,7 +404,11 @@ impl ControlInterfaceConnection {
                             &agent_epoch,
                             &mut logs_sender_shared_map,
                             &mut event_sender_shared_map,
-                        ) {
+                            &pending_request,
+                            &response_sender_clone,
+                        )
+                        .await
+                        {
                             Self::send_initial_hello(&writer_ch_sender_clone).await;
                         }
                         sleep(Duration::from_millis(SLEEP_DURATION)).await;
@@ -588,6 +610,8 @@ impl Connection for ControlInterfaceConnection {
             }
             // Read under the state lock: the epoch only changes together with the state.
             self.request_epoch = self.agent_epoch.load(Ordering::SeqCst);
+            // Also under the state lock, so a loss detected from now on notifies this request.
+            self.pending_request.set(request.request_id.clone());
         }
         let message = ToAnkaios {
             to_ankaios_enum: Some(ToAnkaiosEnum::Request(request)),
@@ -1454,12 +1478,17 @@ mod tests {
         ci.events_senders_map
             .insert(REQUEST_ID_1.to_owned(), events_sender);
 
-        assert!(ControlInterfaceConnection::handle_agent_lost(
-            &ci.state,
-            &ci.agent_epoch,
-            &mut ci.log_senders_map,
-            &mut ci.events_senders_map,
-        ));
+        assert!(
+            ControlInterfaceConnection::handle_agent_lost(
+                &ci.state,
+                &ci.agent_epoch,
+                &mut ci.log_senders_map,
+                &mut ci.events_senders_map,
+                &ci.pending_request,
+                &ci.response_sender,
+            )
+            .await
+        );
         assert_eq!(get_state(&ci), ControlInterfaceState::AgentDisconnected);
 
         assert_eq!(logs_receiver.recv().await, Some(buffered));
@@ -1467,12 +1496,48 @@ mod tests {
         assert_eq!(events_receiver.recv().await, None);
 
         // Already disconnected, nothing happens a second time.
-        assert!(!ControlInterfaceConnection::handle_agent_lost(
-            &ci.state,
-            &ci.agent_epoch,
-            &mut ci.log_senders_map,
-            &mut ci.events_senders_map,
-        ));
+        assert!(
+            !ControlInterfaceConnection::handle_agent_lost(
+                &ci.state,
+                &ci.agent_epoch,
+                &mut ci.log_senders_map,
+                &mut ci.events_senders_map,
+                &ci.pending_request,
+                &ci.response_sender,
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn utest_control_interface_agent_lost_notifies_pending_request() {
+        let (response_sender, mut response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        let (writer_sender, _writer_receiver) = mpsc::channel::<ToAnkaios>(CHANNEL_SIZE);
+        ci.writer_ch_sender = Some(writer_sender);
+        ci.state
+            .lock()
+            .unwrap()
+            .clone_from(&ControlInterfaceState::Connected);
+
+        let request = generate_test_request().to_proto();
+        let request_id = request.request_id.clone();
+        ci.write_request(request).await.unwrap();
+        assert!(
+            ControlInterfaceConnection::handle_agent_lost(
+                &ci.state,
+                &ci.agent_epoch,
+                &mut ci.log_senders_map,
+                &mut ci.events_senders_map,
+                &ci.pending_request,
+                &ci.response_sender,
+            )
+            .await
+        );
+
+        let notification = response_receiver.try_recv().unwrap();
+        assert_eq!(notification.id, request_id);
+        assert_eq!(notification.content, ResponseType::ConnectionInterrupted);
     }
 
     #[tokio::test]
@@ -1490,12 +1555,17 @@ mod tests {
         ci.write_request(generate_test_request().to_proto())
             .await
             .unwrap();
-        assert!(ControlInterfaceConnection::handle_agent_lost(
-            &ci.state,
-            &ci.agent_epoch,
-            &mut ci.log_senders_map,
-            &mut ci.events_senders_map,
-        ));
+        assert!(
+            ControlInterfaceConnection::handle_agent_lost(
+                &ci.state,
+                &ci.agent_epoch,
+                &mut ci.log_senders_map,
+                &mut ci.events_senders_map,
+                &ci.pending_request,
+                &ci.response_sender,
+            )
+            .await
+        );
 
         let (logs_sender, _logs_receiver) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
         assert!(matches!(
