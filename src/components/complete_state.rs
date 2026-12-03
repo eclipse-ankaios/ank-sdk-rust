@@ -17,12 +17,15 @@
 use serde_yaml::Value;
 use std::collections::HashMap;
 
+use crate::AnkaiosError;
 use crate::ankaios_api;
 use crate::components::manifest::Manifest;
 use crate::components::workload_mod::Workload;
 use crate::components::workload_state_mod::WorkloadStateCollection;
 use crate::extensions::UnreachableOption;
 use ankaios_api::ank_base;
+
+mod state_yaml;
 
 /// The API version supported by Ankaios.
 const SUPPORTED_API_VERSION: &str = "v1";
@@ -148,6 +151,29 @@ impl CompleteState {
         let mut obj = Self::new();
         obj.complete_state.desired_state = Some(manifest.to_desired_state());
         obj
+    }
+
+    /// Parses the writable parts of an `ank get state` YAML or JSON document.
+    ///
+    /// Accepts `desiredState` and agent `tags`, including filtered state. Read-only data such as
+    /// `workloadStates`, `effectiveState`, and agent `status` is ignored.
+    ///
+    /// ## Arguments
+    ///
+    /// * `state_str` - The full or filtered state document in YAML or JSON format.
+    ///
+    /// ## Returns
+    ///
+    /// A [`CompleteState`] containing the writable fields supplied in the document.
+    ///
+    /// ## Errors
+    ///
+    /// Returns [`AnkaiosError::ManifestParsingError`] if the input is not a YAML or JSON mapping
+    /// or contains malformed writable data.
+    pub fn from_state_yaml<T: Into<String>>(state_str: T) -> Result<Self, AnkaiosError> {
+        Ok(Self {
+            complete_state: state_yaml::parse(&state_str.into())?,
+        })
     }
 
     #[doc(hidden)]
