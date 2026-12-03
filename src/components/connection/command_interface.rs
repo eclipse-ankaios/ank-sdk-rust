@@ -28,6 +28,7 @@ use std::fmt;
 use std::io::{Error as IoError, ErrorKind};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -47,7 +48,9 @@ use crate::ankaios_api::grpc_api::{
     CommanderHello, FromServer, ToServer, command_connection_client::CommandConnectionClient,
     from_server::FromServerEnum, to_server::ToServerEnum,
 };
-use crate::components::connection::{ANKAIOS_VERSION, Connection, SynchronizedSenderMap};
+use crate::components::connection::{
+    ANKAIOS_VERSION, Connection, PendingRequest, SynchronizedSenderMap,
+};
 use crate::components::event_types::EventEntry;
 use crate::components::log_types::LogResponse;
 use crate::components::response::{Response, ResponseType};
@@ -430,6 +433,13 @@ pub struct CommandInterfaceConnection {
     log_senders_map: SynchronizedSenderMap<LogResponse>,
     /// Request ID to events sender mapping.
     events_senders_map: SynchronizedSenderMap<EventEntry>,
+    /// Incremented every time the stream is lost. Campaigns are bound to the stream their request
+    /// was written to, as the Ankaios server does not resume them on a new stream.
+    stream_epoch: Arc<AtomicU64>,
+    /// The [`stream_epoch`](Self::stream_epoch) at the time of the last written request.
+    request_epoch: u64,
+    /// The request awaiting its reply, to notify the caller if the stream is lost meanwhile.
+    pending_request: PendingRequest,
 }
 
 /// What the reader task needs from a connection: read the next message, or (re)connect. Lets
@@ -506,10 +516,14 @@ async fn read_until_disconnected<T: ReaderTransport>(
     response_sender: &mpsc::Sender<Response>,
     logs_sender_map: &mut SynchronizedSenderMap<LogResponse>,
     events_sender_map: &mut SynchronizedSenderMap<EventEntry>,
+    pending_request: &PendingRequest,
 ) {
     loop {
         match transport.next_message().await {
             Ok(Some(from_server)) => {
+                if let Some(FromServerEnum::Response(response)) = &from_server.from_server_enum {
+                    pending_request.clear_if(&response.request_id);
+                }
                 CommandInterfaceConnection::handle_decoded_response(
                     from_server,
                     response_sender,
@@ -563,6 +577,7 @@ async fn reconnect_until_connected_or_terminated<T: ReaderTransport>(
 /// Reads continuously from `transport`, reconnecting every [`RECONNECT_INTERVAL_MILLIS`] if the
 /// connection is lost, until `state` becomes [`CommandInterfaceState::Terminated`]. A free function
 /// so tests can call it directly instead of through [`tokio::spawn`].
+#[allow(clippy::too_many_arguments)]
 async fn run_reader_loop<T: ReaderTransport>(
     mut transport: T,
     state: Arc<Mutex<CommandInterfaceState>>,
@@ -570,6 +585,8 @@ async fn run_reader_loop<T: ReaderTransport>(
     response_sender: mpsc::Sender<Response>,
     mut logs_sender_map: SynchronizedSenderMap<LogResponse>,
     mut events_sender_map: SynchronizedSenderMap<EventEntry>,
+    stream_epoch: Arc<AtomicU64>,
+    pending_request: PendingRequest,
 ) {
     loop {
         read_until_disconnected(
@@ -577,6 +594,7 @@ async fn run_reader_loop<T: ReaderTransport>(
             &response_sender,
             &mut logs_sender_map,
             &mut events_sender_map,
+            &pending_request,
         )
         .await;
 
@@ -587,7 +605,15 @@ async fn run_reader_loop<T: ReaderTransport>(
                 return;
             }
             *state_guard = CommandInterfaceState::Reconnecting;
+            // The campaigns of the lost stream are not resumed by the server. Bumping the epoch
+            // first rejects late registrations, then dropping the senders closes the receivers
+            // once they drained the buffered messages.
+            stream_epoch.fetch_add(1, Ordering::SeqCst);
         }
+        logs_sender_map.clear();
+        events_sender_map.clear();
+        // Queued after the replies already received, so a reply that made it is not lost.
+        pending_request.notify_interrupted(&response_sender).await;
         log::warn!(
             "Lost connection to the Ankaios server, attempting to reconnect every {RECONNECT_INTERVAL_MILLIS}ms..."
         );
@@ -619,6 +645,9 @@ impl CommandInterfaceConnection {
             response_sender,
             log_senders_map: SynchronizedSenderMap::default(),
             events_senders_map: SynchronizedSenderMap::default(),
+            stream_epoch: Arc::new(AtomicU64::new(0)),
+            request_epoch: 0,
+            pending_request: PendingRequest::default(),
         }
     }
 
@@ -753,6 +782,8 @@ impl CommandInterfaceConnection {
             self.response_sender.clone(),
             self.log_senders_map.clone(),
             self.events_senders_map.clone(),
+            Arc::clone(&self.stream_epoch),
+            self.pending_request.clone(),
         )));
     }
 
@@ -876,9 +907,13 @@ impl Connection for CommandInterfaceConnection {
     }
 
     async fn write_request(&mut self, request: AnkaiosRequest) -> Result<(), AnkaiosError> {
+        let request_id = request.request_id.clone();
         let maybe_sender = {
             let state_guard = self.state.lock().unwrap_or_else(|_| unreachable!());
             if *state_guard == CommandInterfaceState::Connected {
+                self.request_epoch = self.stream_epoch.load(Ordering::SeqCst);
+                // Also under the state lock, so a loss detected from now on notifies this request.
+                self.pending_request.set(request_id.clone());
                 self.writer_ch_sender
                     .lock()
                     .unwrap_or_else(|_| unreachable!())
@@ -899,6 +934,7 @@ impl Connection for CommandInterfaceConnection {
             })
             .await
             .map_err(|err| {
+                self.pending_request.clear_if(&request_id);
                 log::error!("Error while sending request: '{err}'");
                 AnkaiosError::ConnectionError(format!(
                     "Could not write to the command interface, connection lost: '{err}'"
@@ -906,9 +942,18 @@ impl Connection for CommandInterfaceConnection {
             })
     }
 
-    fn add_log_campaign(&mut self, request_id: String, logs_sender: mpsc::Sender<LogResponse>) {
+    fn add_log_campaign(
+        &mut self,
+        request_id: String,
+        logs_sender: mpsc::Sender<LogResponse>,
+    ) -> Result<(), AnkaiosError> {
         log::trace!("Add log campaign with request id: '{request_id}'");
-        self.log_senders_map.insert(request_id, logs_sender);
+        self.log_senders_map.register(
+            request_id,
+            logs_sender,
+            &self.stream_epoch,
+            self.request_epoch,
+        )
     }
 
     fn remove_log_campaign(&mut self, request_id: &str) {
@@ -917,9 +962,18 @@ impl Connection for CommandInterfaceConnection {
         }
     }
 
-    fn add_events_campaign(&mut self, request_id: String, events_sender: mpsc::Sender<EventEntry>) {
+    fn add_events_campaign(
+        &mut self,
+        request_id: String,
+        events_sender: mpsc::Sender<EventEntry>,
+    ) -> Result<(), AnkaiosError> {
         log::trace!("Add event campaign with request id: '{request_id}'");
-        self.events_senders_map.insert(request_id, events_sender);
+        self.events_senders_map.register(
+            request_id,
+            events_sender,
+            &self.stream_epoch,
+            self.request_epoch,
+        )
     }
 
     fn remove_events_campaign(&mut self, request_id: &str) {
@@ -939,6 +993,7 @@ impl Connection for CommandInterfaceConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::mpsc;
@@ -948,11 +1003,12 @@ mod tests {
     use super::has_permission_denied;
     use super::{
         CommandInterfaceConnection, CommandInterfaceState, Connection, FromServer, FromServerEnum,
-        GrpcConfig, MockReaderTransport, SynchronizedSenderMap, ToServer, ToServerEnum,
-        error_chain, run_reader_loop,
+        GrpcConfig, MockReaderTransport, PendingRequest, SynchronizedSenderMap, ToServer,
+        ToServerEnum, error_chain, run_reader_loop,
     };
     use crate::ankaios_api::ank_base::{self, response::ResponseContent as AnkaiosResponseContent};
     use crate::components::request::{Request, generate_test_request};
+    use crate::components::response::ResponseType;
     use crate::components::response::{
         generate_test_ank_base_update_state_success, generate_test_proto_log_entries_response,
     };
@@ -1321,7 +1377,9 @@ mod tests {
         let (mut connection, _response_receiver) = generate_test_command_interface_connection();
         let (logs_sender, _logs_receiver) = mpsc::channel(CHANNEL_SIZE);
 
-        connection.add_log_campaign(REQUEST_ID.to_owned(), logs_sender);
+        connection
+            .add_log_campaign(REQUEST_ID.to_owned(), logs_sender)
+            .unwrap();
         assert!(
             connection
                 .log_senders_map
@@ -1347,7 +1405,9 @@ mod tests {
         let (mut connection, _response_receiver) = generate_test_command_interface_connection();
         let (events_sender, _events_receiver) = mpsc::channel(CHANNEL_SIZE);
 
-        connection.add_events_campaign(REQUEST_ID.to_owned(), events_sender);
+        connection
+            .add_events_campaign(REQUEST_ID.to_owned(), events_sender)
+            .unwrap();
         assert!(
             connection
                 .events_senders_map
@@ -1366,6 +1426,208 @@ mod tests {
                 .unwrap()
                 .contains_key(REQUEST_ID)
         );
+    }
+
+    #[tokio::test]
+    async fn utest_command_interface_campaign_registration_rejected_after_stream_lost() {
+        let (mut connection, _response_receiver) = generate_test_command_interface_connection();
+        *connection.state.lock().unwrap() = CommandInterfaceState::Connected;
+        let (writer_sender, _writer_receiver) = mpsc::channel::<ToServer>(1);
+        *connection.writer_ch_sender.lock().unwrap() = Some(writer_sender);
+
+        // The request is written on the current stream, which is then lost.
+        connection
+            .write_request(generate_test_request().to_proto())
+            .await
+            .unwrap();
+        connection.stream_epoch.fetch_add(1, Ordering::SeqCst);
+
+        let (logs_sender, _logs_receiver) = mpsc::channel(CHANNEL_SIZE);
+        assert!(matches!(
+            connection.add_log_campaign(REQUEST_ID.to_owned(), logs_sender),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        let (events_sender, _events_receiver) = mpsc::channel(CHANNEL_SIZE);
+        assert!(matches!(
+            connection.add_events_campaign(REQUEST_ID.to_owned(), events_sender),
+            Err(AnkaiosError::ConnectionError(_))
+        ));
+        assert!(
+            connection
+                .log_senders_map
+                .senders_map
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            connection
+                .events_senders_map
+                .senders_map
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn utest_run_reader_loop_closes_campaigns_of_lost_stream() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let state = Arc::new(Mutex::new(CommandInterfaceState::Connected));
+        let writer_ch_sender = Arc::new(Mutex::new(None));
+        let stream_epoch = Arc::new(AtomicU64::new(0));
+
+        let mut logs_sender_map = SynchronizedSenderMap::default();
+        let mut events_sender_map = SynchronizedSenderMap::default();
+        let (logs_sender, mut logs_receiver) = mpsc::channel(CHANNEL_SIZE);
+        let (events_sender, mut events_receiver) = mpsc::channel(CHANNEL_SIZE);
+        let log_response = LogResponse::LogEntries(vec![]);
+        logs_sender.try_send(log_response.clone()).unwrap();
+        logs_sender_map.insert(REQUEST_ID.to_owned(), logs_sender);
+        events_sender_map.insert(REQUEST_ID.to_owned(), events_sender);
+
+        let mut mock_transport = MockReaderTransport::new();
+        mock_transport
+            .expect_next_message()
+            .times(1)
+            .return_once(|| Err(tonic::Status::unavailable("connection dropped")));
+        // Keep the reader in the reconnect loop so that only the cleanup is observed.
+        mock_transport
+            .expect_attempt_connect()
+            .returning(|| Err(AnkaiosError::ConnectionError("unreachable".to_owned())));
+
+        let task = tokio::spawn(run_reader_loop(
+            mock_transport,
+            Arc::clone(&state),
+            writer_ch_sender,
+            response_sender,
+            logs_sender_map,
+            events_sender_map,
+            Arc::clone(&stream_epoch),
+            PendingRequest::default(),
+        ));
+
+        // The buffered record is still delivered, afterwards the receiver is closed.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), logs_receiver.recv())
+                .await
+                .unwrap(),
+            Some(log_response)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), logs_receiver.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), events_receiver.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(stream_epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(*state.lock().unwrap(), CommandInterfaceState::Reconnecting);
+        task.abort();
+    }
+
+    /// Runs the reader loop on a stream that yields `reply_ids` and then drops, while a request
+    /// with `pending_id` awaits its reply. Returns the responses forwarded to the caller.
+    async fn run_loop_until_stream_drop(pending_id: &str, reply_ids: &[&str]) -> Vec<Response> {
+        let (response_sender, mut response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let pending_request = PendingRequest::default();
+        pending_request.set(pending_id.to_owned());
+
+        let mut mock_transport = MockReaderTransport::new();
+        let mut seq = mockall::Sequence::new();
+        for reply_id in reply_ids {
+            let id = (*reply_id).to_owned();
+            mock_transport
+                .expect_next_message()
+                .times(1)
+                .in_sequence(&mut seq)
+                .return_once(move || {
+                    Ok(Some(FromServer {
+                        from_server_enum: Some(FromServerEnum::Response(
+                            generate_test_ank_base_update_state_success(id),
+                        )),
+                    }))
+                });
+        }
+        mock_transport
+            .expect_next_message()
+            .times(1)
+            .in_sequence(&mut seq)
+            .return_once(|| Err(tonic::Status::unavailable("connection dropped")));
+        mock_transport
+            .expect_attempt_connect()
+            .returning(|| Err(AnkaiosError::ConnectionError("unreachable".to_owned())));
+
+        let task = tokio::spawn(run_reader_loop(
+            mock_transport,
+            Arc::new(Mutex::new(CommandInterfaceState::Connected)),
+            Arc::new(Mutex::new(None)),
+            response_sender,
+            SynchronizedSenderMap::default(),
+            SynchronizedSenderMap::default(),
+            Arc::new(AtomicU64::new(0)),
+            pending_request,
+        ));
+
+        sleep(Duration::from_millis(200)).await;
+        task.abort();
+        let mut responses = Vec::new();
+        while let Ok(response) = response_receiver.try_recv() {
+            responses.push(response);
+        }
+        responses
+    }
+
+    #[tokio::test]
+    async fn utest_run_reader_loop_notifies_pending_request_when_stream_lost() {
+        // A reply for another request arrives first and is still forwarded before the notice.
+        let responses = run_loop_until_stream_drop("req_2", &["req_1"]).await;
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].get_request_id(), "req_1");
+        assert_eq!(responses[1].get_request_id(), "req_2");
+        assert_eq!(responses[1].content, ResponseType::ConnectionInterrupted);
+    }
+
+    #[tokio::test]
+    async fn utest_run_reader_loop_does_not_notify_answered_request() {
+        let responses = run_loop_until_stream_drop("req_1", &["req_1"]).await;
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].get_request_id(), "req_1");
+        assert_ne!(responses[0].content, ResponseType::ConnectionInterrupted);
+    }
+
+    #[tokio::test]
+    async fn utest_command_interface_write_request_marks_request_pending() {
+        let (mut connection, _response_receiver) = generate_test_command_interface_connection();
+        *connection.state.lock().unwrap() = CommandInterfaceState::Connected;
+        let (writer_sender, writer_receiver) = mpsc::channel::<ToServer>(1);
+        *connection.writer_ch_sender.lock().unwrap() = Some(writer_sender);
+        let (response_sender, mut response_receiver) = mpsc::channel::<Response>(1);
+
+        let request = generate_test_request().to_proto();
+        let request_id = request.request_id.clone();
+        connection.write_request(request.clone()).await.unwrap();
+        connection
+            .pending_request
+            .notify_interrupted(&response_sender)
+            .await;
+        assert_eq!(response_receiver.try_recv().unwrap().id, request_id);
+
+        // A failed write is not left pending.
+        drop(writer_receiver);
+        assert!(connection.write_request(request).await.is_err());
+        connection
+            .pending_request
+            .notify_interrupted(&response_sender)
+            .await;
+        assert!(response_receiver.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1584,6 +1846,8 @@ mod tests {
             response_sender,
             SynchronizedSenderMap::default(),
             SynchronizedSenderMap::default(),
+            Arc::new(AtomicU64::new(0)),
+            PendingRequest::default(),
         ));
 
         let first = tokio::time::timeout(Duration::from_millis(200), response_receiver.recv())
@@ -1625,6 +1889,8 @@ mod tests {
             response_sender,
             SynchronizedSenderMap::default(),
             SynchronizedSenderMap::default(),
+            Arc::new(AtomicU64::new(0)),
+            PendingRequest::default(),
         ));
 
         tokio::time::timeout(Duration::from_millis(200), task)
