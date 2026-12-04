@@ -240,14 +240,15 @@ fn parse_workloads(
 /// ## Errors
 ///
 /// Returns an [`AnkaiosError`]::[`ManifestParsingError`](AnkaiosError::ManifestParsingError)
-/// if the section cannot be deserialized into a [`ank_base::ConfigMap`].
+/// if the section is not a valid map of configuration names to values.
 fn parse_configs(
     manifest: &serde_yaml::Value,
 ) -> Result<Option<ank_base::ConfigMap>, AnkaiosError> {
     manifest
         .get("configs")
         .map(|v| {
-            serde_yaml::from_value::<ank_base::ConfigMap>(v.clone())
+            serde_yaml::from_value(v.clone())
+                .map(|configs| ank_base::ConfigMap { configs })
                 .map_err(|e| AnkaiosError::ManifestParsingError(e.to_string()))
         })
         .transpose()
@@ -356,5 +357,24 @@ mod tests {
         assert!(manifest_result.is_ok());
         let manifest: Manifest = manifest_result.unwrap();
         assert_eq!(manifest.calculate_masks().len(), 0);
+    }
+
+    #[test]
+    fn utest_empty_configs_are_omitted_from_serialized_state() {
+        let manifest = Manifest::from_string("apiVersion: v1\nconfigs: {}").unwrap();
+        let state = manifest.to_desired_state();
+
+        assert!(
+            state
+                .configs
+                .as_ref()
+                .is_some_and(|map| map.configs.is_empty())
+        );
+        assert!(
+            serde_yaml::to_value(state)
+                .unwrap()
+                .get("configs")
+                .is_none()
+        );
     }
 }
