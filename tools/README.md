@@ -19,3 +19,5 @@ This script provides multiple ways to install Ankaios, from an official release 
 ## fetch_protos.sh
 
 Fetches `ank_base.proto`, `control_api.proto` and `grpc_api.proto` from a branch or tag of the Ankaios repository into the `proto` directory (or into the directory given with `--output`). Use the `--help` for more details.
+
+The [weekly workflow](../.github/workflows/weekly.yml) uses this script to compare the SDK's schemas with Ankaios `main`. It fetches and compares the upstream protobuf build annotations separately, ignoring Rust formatting and requirement-link comments.

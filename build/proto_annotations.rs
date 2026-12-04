@@ -63,6 +63,7 @@ fn annotate_complete_state(builder: Builder) -> Builder {
             "State.configs",
             "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
+        .field_attribute("State.configs", "#[serde(flatten)]")
         // Execution states
         .enum_attribute(
             "ExecutionStateEnum",
@@ -231,7 +232,7 @@ fn annotate_configs(builder: Builder) -> Builder {
     builder
         .field_attribute(
             "ConfigMap.configs",
-            "#[serde(flatten, skip_serializing_if = \"::std::collections::HashMap::is_empty\")]",
+            "#[serde(skip_serializing_if = \"::std::collections::HashMap::is_empty\")]",
         )
         .message_attribute("ank_base.ConfigItem", "#[serde(transparent)]")
         .message_attribute("ank_base.ConfigArray", "#[serde(transparent)]")
