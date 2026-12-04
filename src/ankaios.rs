@@ -402,6 +402,77 @@ impl Ankaios {
         }
     }
 
+    fn handle_update_state_success_response(
+        response: Response,
+        operation_name: &str,
+    ) -> Result<UpdateStateSuccess, AnkaiosError> {
+        match response.content {
+            ResponseType::UpdateStateSuccess(update_state_success) => {
+                log::info!(
+                    "Update successful: {:?} added workloads, {:?} deleted workloads",
+                    update_state_success.added_workloads.len(),
+                    update_state_success.deleted_workloads.len()
+                );
+                Ok(*update_state_success)
+            }
+            ResponseType::Error(error) => {
+                log::error!("Error while trying to {operation_name}: {error}");
+                Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            _ => {
+                log::error!("Received unexpected response type.");
+                Err(AnkaiosError::ResponseError(
+                    "Received unexpected response type.".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn handle_simple_success_response(
+        response: Response,
+        operation_name: &str,
+    ) -> Result<(), AnkaiosError> {
+        match response.content {
+            ResponseType::UpdateStateSuccess(_) => {
+                log::info!("Update successful");
+                Ok(())
+            }
+            ResponseType::Error(error) => {
+                log::error!("Error while trying to {operation_name}: {error}");
+                Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            _ => {
+                log::error!("Received unexpected response type.");
+                Err(AnkaiosError::ResponseError(
+                    "Received unexpected response type.".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn handle_cancel_response(
+        response: Response,
+        response_type_name: &str,
+        operation_name: &str,
+    ) -> Result<(), AnkaiosError> {
+        match response.content {
+            ResponseType::EventsCancelAccepted | ResponseType::LogsCancelAccepted => {
+                log::trace!("Received {response_type_name}: {operation_name} successfully.");
+                Ok(())
+            }
+            ResponseType::Error(error) => {
+                log::error!("Error while trying to {operation_name}: {error}");
+                Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            _ => {
+                log::error!("Received unexpected response type.");
+                Err(AnkaiosError::ResponseError(
+                    "Received unexpected response type.".to_owned(),
+                ))
+            }
+        }
+    }
+
     /// Send a request to apply a [Manifest].
     ///
     /// ## Arguments
@@ -430,26 +501,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to apply manifest: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "apply manifest")
     }
 
     /// Send a request to delete a [Manifest].
@@ -480,26 +532,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete manifest: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "delete manifest")
     }
 
     /// Updates Ankaios state using the raw update interface.
@@ -550,26 +583,7 @@ impl Ankaios {
         let request = UpdateStateRequest::new(&complete_state, masks);
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to set state: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "set state")
     }
 
     /// Send a request to run a [Workload].
@@ -607,26 +621,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to apply workload: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "apply workload")
     }
 
     /// Send a request to get the [Workload] that matches the given name.
@@ -686,26 +681,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete workload: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "delete workload")
     }
 
     /// Send a request to update the configs
@@ -738,26 +714,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to update configs: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "update configs")
     }
 
     /// Send a request to add a config with the provided name.
@@ -795,26 +752,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to add the config: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "add the config")
     }
 
     /// Send a request to get all the configs.
@@ -881,22 +819,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(_) => {
-                log::info!("Update successful");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete all configs: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_simple_success_response(response, "delete all configs")
     }
 
     /// Send a request to delete the config with the provided name.
@@ -922,22 +845,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(_) => {
-                log::info!("Update successful");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete config: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_simple_success_response(response, "delete config")
     }
 
     /// Send a request to get the [complete state](CompleteState).
@@ -1305,22 +1213,7 @@ impl Ankaios {
             .remove_log_campaign(&logs_cancel_request.get_id());
         let response = self.send_request(logs_cancel_request).await?;
 
-        match response.content {
-            ResponseType::LogsCancelAccepted => {
-                log::trace!("Received LogsCancelAccepted: log campaign canceled successfully.");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to cancel log campaign: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_cancel_response(response, "LogsCancelAccepted", "cancel log campaign")
     }
 
     /// Register to an event campaign.
@@ -1400,22 +1293,7 @@ impl Ankaios {
             .remove_events_campaign(&events_cancel_request.get_id());
         let response = self.send_request(events_cancel_request).await?;
 
-        match response.content {
-            ResponseType::EventsCancelAccepted => {
-                log::trace!("Received EventsCancelAccepted: unregistered successfully.");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to unregister from the campaign: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_cancel_response(response, "EventsCancelAccepted", "unregister from the campaign")
     }
 }
 
