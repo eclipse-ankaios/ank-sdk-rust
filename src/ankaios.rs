@@ -402,6 +402,77 @@ impl Ankaios {
         }
     }
 
+    fn handle_update_state_success_response(
+        response: Response,
+        operation_name: &str,
+    ) -> Result<UpdateStateSuccess, AnkaiosError> {
+        match response.content {
+            ResponseType::UpdateStateSuccess(update_state_success) => {
+                log::info!(
+                    "Update successful: {:?} added workloads, {:?} deleted workloads",
+                    update_state_success.added_workloads.len(),
+                    update_state_success.deleted_workloads.len()
+                );
+                Ok(*update_state_success)
+            }
+            ResponseType::Error(error) => {
+                log::error!("Error while trying to {operation_name}: {error}");
+                Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            _ => {
+                log::error!("Received unexpected response type.");
+                Err(AnkaiosError::ResponseError(
+                    "Received unexpected response type.".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn handle_simple_success_response(
+        response: Response,
+        operation_name: &str,
+    ) -> Result<(), AnkaiosError> {
+        match response.content {
+            ResponseType::UpdateStateSuccess(_) => {
+                log::info!("Update successful");
+                Ok(())
+            }
+            ResponseType::Error(error) => {
+                log::error!("Error while trying to {operation_name}: {error}");
+                Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            _ => {
+                log::error!("Received unexpected response type.");
+                Err(AnkaiosError::ResponseError(
+                    "Received unexpected response type.".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn handle_cancel_response(
+        response: Response,
+        response_type_name: &str,
+        operation_name: &str,
+    ) -> Result<(), AnkaiosError> {
+        match response.content {
+            ResponseType::EventsCancelAccepted | ResponseType::LogsCancelAccepted => {
+                log::trace!("Received {response_type_name}: {operation_name} successfully.");
+                Ok(())
+            }
+            ResponseType::Error(error) => {
+                log::error!("Error while trying to {operation_name}: {error}");
+                Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            _ => {
+                log::error!("Received unexpected response type.");
+                Err(AnkaiosError::ResponseError(
+                    "Received unexpected response type.".to_owned(),
+                ))
+            }
+        }
+    }
+
     /// Send a request to apply a [Manifest].
     ///
     /// ## Arguments
@@ -430,26 +501,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to apply manifest: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "apply manifest")
     }
 
     /// Send a request to delete a [Manifest].
@@ -480,26 +532,58 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete manifest: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "delete manifest")
+    }
+
+    /// Updates Ankaios state using the raw update interface.
+    ///
+    /// `state_str` accepts complete or filtered YAML or JSON as returned by `ank get state`.
+    /// It applies `desiredState` and agent `tags`; read-only `workloadStates`, `effectiveState`,
+    /// and agent `status` are ignored. Include `apiVersion` if you supply `desiredState`.
+    ///
+    /// `masks` contains dot-separated paths such as `desiredState.workloads.nginx.runtime`
+    /// or `agents.agent_A.tags.zone`. A masked path absent from the document is removed.
+    /// **An empty mask list replaces the entire desired state; it is not a no-op.**
+    ///
+    /// ## Example
+    ///
+    /// Set one tag without replacing the other tags:
+    ///
+    /// ```rust,no_run
+    /// # use ankaios_sdk::{Ankaios, AnkaiosError};
+    /// # async fn set_zone(ankaios: &mut Ankaios) -> Result<(), AnkaiosError> {
+    /// ankaios
+    ///     .set_state_yaml(
+    ///         "agents: {agent_A: {tags: {zone: west}}}",
+    ///         vec!["agents.agent_A.tags.zone".to_owned()],
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ## Returns
+    ///
+    /// An [`UpdateStateSuccess`] listing the added and deleted workload instance names.
+    ///
+    /// ## Errors
+    ///
+    /// - [`AnkaiosError::ManifestParsingError`] if the state is not a YAML or JSON mapping or contains malformed writable data;
+    /// - [`AnkaiosError`]::[`ConnectionError`](AnkaiosError::ConnectionError) if not connected;
+    /// - [`AnkaiosError`]::[`TimeoutError`](AnkaiosError::TimeoutError) if the timeout was reached while waiting for the response;
+    /// - [`AnkaiosError`]::[`AnkaiosResponseError`](AnkaiosError::AnkaiosResponseError) if [Ankaios](https://eclipse-ankaios.github.io/ankaios) returned an error;
+    /// - [`AnkaiosError`]::[`ResponseError`](AnkaiosError::ResponseError) if the response has the wrong type;
+    /// - [`AnkaiosError`]::[`ConnectionClosedError`](AnkaiosError::ConnectionClosedError) if the connection was closed.
+    pub async fn set_state_yaml<T: Into<String>>(
+        &mut self,
+        state_str: T,
+        masks: Vec<String>,
+    ) -> Result<UpdateStateSuccess, AnkaiosError> {
+        let complete_state = CompleteState::from_state_yaml(state_str)?;
+        let request = UpdateStateRequest::new(&complete_state, masks);
+        let response = self.send_request(request).await?;
+
+        Self::handle_update_state_success_response(response, "set state")
     }
 
     /// Send a request to run a [Workload].
@@ -537,26 +621,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to apply workload: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "apply workload")
     }
 
     /// Send a request to get the [Workload] that matches the given name.
@@ -616,26 +681,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete workload: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "delete workload")
     }
 
     /// Send a request to update the configs
@@ -668,26 +714,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to update configs: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "update configs")
     }
 
     /// Send a request to add a config with the provided name.
@@ -725,26 +752,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(update_state_success) => {
-                log::info!(
-                    "Update successful: {:?} added workloads, {:?} deleted workloads",
-                    update_state_success.added_workloads.len(),
-                    update_state_success.deleted_workloads.len()
-                );
-                Ok(*update_state_success)
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to add the config: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_update_state_success_response(response, "add the config")
     }
 
     /// Send a request to get all the configs.
@@ -811,22 +819,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(_) => {
-                log::info!("Update successful");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete all configs: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_simple_success_response(response, "delete all configs")
     }
 
     /// Send a request to delete the config with the provided name.
@@ -852,22 +845,7 @@ impl Ankaios {
         // Wait for the response
         let response = self.send_request(request).await?;
 
-        match response.content {
-            ResponseType::UpdateStateSuccess(_) => {
-                log::info!("Update successful");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to delete config: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_simple_success_response(response, "delete config")
     }
 
     /// Send a request to get the [complete state](CompleteState).
@@ -1235,22 +1213,7 @@ impl Ankaios {
             .remove_log_campaign(&logs_cancel_request.get_id());
         let response = self.send_request(logs_cancel_request).await?;
 
-        match response.content {
-            ResponseType::LogsCancelAccepted => {
-                log::trace!("Received LogsCancelAccepted: log campaign canceled successfully.");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to cancel log campaign: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_cancel_response(response, "LogsCancelAccepted", "cancel log campaign")
     }
 
     /// Register to an event campaign.
@@ -1330,22 +1293,7 @@ impl Ankaios {
             .remove_events_campaign(&events_cancel_request.get_id());
         let response = self.send_request(events_cancel_request).await?;
 
-        match response.content {
-            ResponseType::EventsCancelAccepted => {
-                log::trace!("Received EventsCancelAccepted: unregistered successfully.");
-                Ok(())
-            }
-            ResponseType::Error(error) => {
-                log::error!("Error while trying to unregister from the campaign: {error}");
-                Err(AnkaiosError::AnkaiosResponseError(error))
-            }
-            _ => {
-                log::error!("Received unexpected response type.");
-                Err(AnkaiosError::ResponseError(
-                    "Received unexpected response type.".to_owned(),
-                ))
-            }
-        }
+        Self::handle_cancel_response(response, "EventsCancelAccepted", "unregister from the campaign")
     }
 }
 
@@ -1487,8 +1435,8 @@ mod tests {
 
     use super::{
         AGENTS_PREFIX, AgentAttributes, Ankaios, AnkaiosError, CHANNEL_SIZE, CONFIGS_PREFIX,
-        CompleteState, DEFAULT_TIMEOUT, EventsCampaignResponse, Response, WORKLOAD_STATES_PREFIX,
-        WorkloadInstanceName, WorkloadStateEnum, generate_test_ankaios,
+        CompleteState, DEFAULT_TIMEOUT, EventsCampaignResponse, Response, UpdateStateSuccess,
+        WORKLOAD_STATES_PREFIX, WorkloadInstanceName, WorkloadStateEnum, generate_test_ankaios,
     };
     use crate::ankaios_api::ank_base::Request as AnkaiosRequest;
     use crate::components::connection::MockConnection;
@@ -2044,6 +1992,202 @@ mod tests {
         let result = method_handle.await.unwrap();
         assert!(result.is_err());
         assert!(matches!(result, Err(AnkaiosError::ResponseError(_))));
+    }
+
+    #[tokio::test]
+    async fn itest_set_state_yaml_ok() {
+        let _guard = MOCKALL_SYNC.lock().await;
+
+        let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+
+        let masks = vec![
+            "desiredState.workloads.nginx_test.runtime".to_owned(),
+            "desiredState.configs.config1".to_owned(),
+            "desiredState.configs.config_to_remove".to_owned(),
+            "agents.agent_A.tags.zone".to_owned(),
+        ];
+
+        let mut ci_mock = MockConnection::default();
+        ci_mock
+            .expect_write_request()
+            .times(1)
+            .return_once(|request: AnkaiosRequest| {
+                request_sender.send(request).unwrap();
+                Ok(())
+            });
+        ci_mock.expect_disconnect().times(1).returning(|| Ok(()));
+
+        let (mut ank, response_sender) = generate_test_ankaios(ci_mock);
+
+        let state_yaml = r"
+desiredState:
+    apiVersion: v1
+    workloads:
+        nginx_test:
+            runtime: podman
+    configs:
+        config1: value1
+agents:
+    agent_A:
+        tags:
+            zone: west
+        status:
+            cpuUsage: 50
+workloadStates: {}
+effectiveState:
+    apiVersion: v1
+";
+
+        let update_masks = masks.clone();
+        let method_handle =
+            tokio::spawn(async move { ank.set_state_yaml(state_yaml, update_masks).await });
+
+        let request = request_receiver.await.unwrap();
+        let content = match request.request_content.unwrap() {
+            RequestContent::UpdateStateRequest(content) => content,
+            other => unreachable!("unexpected request: {other:?}"),
+        };
+        assert_eq!(content.update_mask, masks);
+        let state = content.new_state.unwrap();
+        let desired = state.desired_state.unwrap();
+        assert_eq!(desired.api_version, "v1");
+        let workloads = desired.workloads.unwrap().workloads;
+        assert_eq!(
+            workloads["nginx_test"],
+            crate::ankaios_api::ank_base::Workload {
+                runtime: Some("podman".to_owned()),
+                ..Default::default()
+            }
+        );
+        let configs = desired.configs.unwrap().configs;
+        assert_eq!(configs.len(), 1);
+        assert_eq!(
+            configs["config1"].config_item_enum,
+            Some(crate::ankaios_api::ank_base::ConfigItemEnum::String(
+                "value1".to_owned()
+            ))
+        );
+        let agents = state.agents.unwrap().agents;
+        let agent = &agents["agent_A"];
+        assert_eq!(
+            agent.tags.as_ref().unwrap().tags,
+            HashMap::from([("zone".to_owned(), "west".to_owned())])
+        );
+        assert!(agent.status.is_none());
+        assert!(state.workload_states.is_none());
+        assert!(state.effective_state.is_none());
+
+        let expected = UpdateStateSuccess {
+            added_workloads: vec![WorkloadInstanceName::new(
+                "agent_A".to_owned(),
+                "nginx_test".to_owned(),
+                "new_id".to_owned(),
+            )],
+            deleted_workloads: vec![WorkloadInstanceName::new(
+                "agent_A".to_owned(),
+                "nginx_test".to_owned(),
+                "old_id".to_owned(),
+            )],
+        };
+        let response = Response {
+            content: super::ResponseType::UpdateStateSuccess(Box::new(expected.clone())),
+            id: request.request_id,
+        };
+        response_sender.send(response).await.unwrap();
+
+        assert_eq!(method_handle.await.unwrap().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn itest_set_state_yaml_invalid_input_sends_no_request() {
+        let _guard = MOCKALL_SYNC.lock().await;
+
+        let mut ci_mock = MockConnection::default();
+        ci_mock.expect_disconnect().times(1).returning(|| Ok(()));
+
+        let (mut ank, _response_sender) = generate_test_ankaios(ci_mock);
+
+        for invalid_state in [
+            "{ invalid yaml: [",
+            "agents: {agent_A: {tags: {zone: 123}}}",
+        ] {
+            let result = ank
+                .set_state_yaml(invalid_state, vec!["agents.agent_A.tags.zone".to_owned()])
+                .await;
+            assert!(matches!(result, Err(AnkaiosError::ManifestParsingError(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn itest_set_state_yaml_err() {
+        let _guard = MOCKALL_SYNC.lock().await;
+
+        let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+
+        let masks = vec!["desiredState.workloads.nginx_test".to_owned()];
+
+        let mut ci_mock = MockConnection::default();
+        ci_mock
+            .expect_write_request()
+            .times(1)
+            .return_once(|request: AnkaiosRequest| {
+                request_sender.send(request).unwrap();
+                Ok(())
+            });
+        ci_mock.expect_disconnect().times(1).returning(|| Ok(()));
+
+        let (mut ank, response_sender) = generate_test_ankaios(ci_mock);
+
+        let method_handle = tokio::spawn(async move { ank.set_state_yaml("{}", masks).await });
+
+        let request = request_receiver.await.unwrap();
+
+        let response = Response {
+            content: super::ResponseType::Error("test error".to_owned()),
+            id: request.request_id.clone(),
+        };
+        response_sender.send(response).await.unwrap();
+
+        assert!(matches!(
+            method_handle.await.unwrap(),
+            Err(AnkaiosError::AnkaiosResponseError(error)) if error == "test error"
+        ));
+    }
+
+    #[tokio::test]
+    async fn itest_set_state_yaml_mismatch_response_type() {
+        let _guard = MOCKALL_SYNC.lock().await;
+
+        let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+
+        let masks = vec!["desiredState.workloads.nginx_test".to_owned()];
+
+        let mut ci_mock = MockConnection::default();
+        ci_mock
+            .expect_write_request()
+            .times(1)
+            .return_once(|request: AnkaiosRequest| {
+                request_sender.send(request).unwrap();
+                Ok(())
+            });
+        ci_mock.expect_disconnect().times(1).returning(|| Ok(()));
+
+        let (mut ank, response_sender) = generate_test_ankaios(ci_mock);
+
+        let method_handle = tokio::spawn(async move { ank.set_state_yaml("{}", masks).await });
+
+        let request = request_receiver.await.unwrap();
+
+        let response = Response {
+            content: super::ResponseType::CompleteState(Box::default()),
+            id: request.request_id.clone(),
+        };
+        response_sender.send(response).await.unwrap();
+
+        assert!(matches!(
+            method_handle.await.unwrap(),
+            Err(AnkaiosError::ResponseError(_))
+        ));
     }
 
     #[tokio::test]
