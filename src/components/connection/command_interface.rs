@@ -43,7 +43,8 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use tower::service_fn;
 
 use crate::AnkaiosError;
-use crate::ankaios_api::ank_base::Request as AnkaiosRequest;
+use crate::ankaios_api::ank_base::response::ResponseContent as AnkaiosResponseContent;
+use crate::ankaios_api::ank_base::{Request as AnkaiosRequest, Response as AnkaiosResponse};
 use crate::ankaios_api::grpc_api::{
     CommanderHello, FromServer, ToServer, command_connection_client::CommandConnectionClient,
     from_server::FromServerEnum, to_server::ToServerEnum,
@@ -509,6 +510,20 @@ fn has_permission_denied(err: &(dyn StdError + 'static)) -> bool {
     false
 }
 
+/// Checks if the response is log or event traffic of a campaign, not the reply to a request.
+fn is_campaign_message(response: &AnkaiosResponse) -> bool {
+    match &response.response_content {
+        Some(
+            AnkaiosResponseContent::LogEntriesResponse(_)
+            | AnkaiosResponseContent::LogsStopResponse(_),
+        ) => true,
+        Some(AnkaiosResponseContent::CompleteStateResponse(state)) => {
+            state.altered_fields.is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Reads from `transport` until the connection is closed or errors, forwarding every decoded
 /// message to [`CommandInterfaceConnection::handle_decoded_response`].
 async fn read_until_disconnected<T: ReaderTransport>(
@@ -522,7 +537,10 @@ async fn read_until_disconnected<T: ReaderTransport>(
         match transport.next_message().await {
             Ok(Some(from_server)) => {
                 if let Some(FromServerEnum::Response(response)) = &from_server.from_server_enum {
-                    pending_request.clear_if(&response.request_id);
+                    // Campaign traffic carries the campaign ID, which a pending cancellation reuses.
+                    if !is_campaign_message(response) {
+                        pending_request.clear_if(&response.request_id);
+                    }
                 }
                 CommandInterfaceConnection::handle_decoded_response(
                     from_server,
@@ -1531,26 +1549,26 @@ mod tests {
         task.abort();
     }
 
-    /// Runs the reader loop on a stream that yields `reply_ids` and then drops, while a request
+    /// Runs the reader loop on a stream that yields `replies` and then drops, while a request
     /// with `pending_id` awaits its reply. Returns the responses forwarded to the caller.
-    async fn run_loop_until_stream_drop(pending_id: &str, reply_ids: &[&str]) -> Vec<Response> {
+    async fn run_loop_until_stream_drop(
+        pending_id: &str,
+        replies: Vec<ank_base::Response>,
+    ) -> Vec<Response> {
         let (response_sender, mut response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
         let pending_request = PendingRequest::default();
         pending_request.set(pending_id.to_owned());
 
         let mut mock_transport = MockReaderTransport::new();
         let mut seq = mockall::Sequence::new();
-        for reply_id in reply_ids {
-            let id = (*reply_id).to_owned();
+        for reply in replies {
             mock_transport
                 .expect_next_message()
                 .times(1)
                 .in_sequence(&mut seq)
                 .return_once(move || {
                     Ok(Some(FromServer {
-                        from_server_enum: Some(FromServerEnum::Response(
-                            generate_test_ank_base_update_state_success(id),
-                        )),
+                        from_server_enum: Some(FromServerEnum::Response(reply)),
                     }))
                 });
         }
@@ -1586,7 +1604,13 @@ mod tests {
     #[tokio::test]
     async fn utest_run_reader_loop_notifies_pending_request_when_stream_lost() {
         // A reply for another request arrives first and is still forwarded before the notice.
-        let responses = run_loop_until_stream_drop("req_2", &["req_1"]).await;
+        let responses = run_loop_until_stream_drop(
+            "req_2",
+            vec![generate_test_ank_base_update_state_success(
+                "req_1".to_owned(),
+            )],
+        )
+        .await;
 
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0].get_request_id(), "req_1");
@@ -1596,11 +1620,56 @@ mod tests {
 
     #[tokio::test]
     async fn utest_run_reader_loop_does_not_notify_answered_request() {
-        let responses = run_loop_until_stream_drop("req_1", &["req_1"]).await;
+        let responses = run_loop_until_stream_drop(
+            "req_1",
+            vec![generate_test_ank_base_update_state_success(
+                "req_1".to_owned(),
+            )],
+        )
+        .await;
 
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].get_request_id(), "req_1");
         assert_ne!(responses[0].content, ResponseType::ConnectionInterrupted);
+    }
+
+    #[tokio::test]
+    async fn utest_run_reader_loop_campaign_traffic_does_not_clear_pending_request() {
+        // The pending cancellation reuses the campaign ID, so campaign traffic must not clear it.
+        let campaign_messages = vec![
+            ank_base::Response {
+                request_id: "req_1".to_owned(),
+                response_content: Some(AnkaiosResponseContent::LogEntriesResponse(
+                    generate_test_proto_log_entries_response(),
+                )),
+            },
+            ank_base::Response {
+                request_id: "req_1".to_owned(),
+                response_content: Some(AnkaiosResponseContent::LogsStopResponse(
+                    ank_base::LogsStopResponse {
+                        workload_name: Some(ank_base::WorkloadInstanceName {
+                            workload_name: "workload".to_owned(),
+                            agent_name: "agent".to_owned(),
+                            id: "id".to_owned(),
+                        }),
+                    },
+                )),
+            },
+            ank_base::Response {
+                request_id: "req_1".to_owned(),
+                response_content: Some(AnkaiosResponseContent::CompleteStateResponse(Box::new(
+                    ank_base::CompleteStateResponse {
+                        complete_state: Some(ank_base::CompleteState::default()),
+                        altered_fields: Some(ank_base::AlteredFields::default()),
+                    },
+                ))),
+            },
+        ];
+        let responses = run_loop_until_stream_drop("req_1", campaign_messages).await;
+
+        let notice = responses.last().unwrap();
+        assert_eq!(notice.get_request_id(), "req_1");
+        assert_eq!(notice.content, ResponseType::ConnectionInterrupted);
     }
 
     #[tokio::test]

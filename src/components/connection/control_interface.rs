@@ -390,7 +390,6 @@ impl ControlInterfaceConnection {
                         match decoded_response {
                             Ok(from_ankaios) => {
                                 let received_response = Response::new(from_ankaios);
-                                pending_request.clear_if(&received_response.id);
                                 let con_closed_reason: Option<String> =
                                     match &received_response.content {
                                         ResponseType::ConnectionClosedReason(reason) => {
@@ -405,6 +404,7 @@ impl ControlInterfaceConnection {
                                     &response_sender_clone,
                                     &mut logs_sender_shared_map,
                                     &mut event_sender_shared_map,
+                                    &pending_request,
                                 )
                                 .await;
 
@@ -456,7 +456,8 @@ impl ControlInterfaceConnection {
     /// * `received_response` - A decoded [`Response`] object from the control interface;
     /// * `response_sender` - A [`Sender<Response>`] to forward the response;
     /// * `logs_sender_map` - A [`SynchronizedSenderMap<LogResponse>`] to forward log entries and stop responses for a log campaign;
-    /// * `event_sender_map` - A [`SynchronizedSenderMap<EventEntry>`] to forward events for an event campaign
+    /// * `event_sender_map` - A [`SynchronizedSenderMap<EventEntry>`] to forward events for an event campaign;
+    /// * `pending_request` - The request awaiting its reply, cleared only when the reply is forwarded.
     ///
     async fn handle_decoded_response(
         state: &Arc<Mutex<ControlInterfaceState>>,
@@ -464,6 +465,7 @@ impl ControlInterfaceConnection {
         response_sender: &mpsc::Sender<Response>,
         logs_sender_map: &mut SynchronizedSenderMap<LogResponse>,
         event_sender_map: &mut SynchronizedSenderMap<EventEntry>,
+        pending_request: &PendingRequest,
     ) {
         // The state needs to be locked outside of the match because otherwise the temporary created guard
         // will be dropped only at the end, repetitive locking inside the match not being allowed.
@@ -504,6 +506,7 @@ impl ControlInterfaceConnection {
                     log::warn!("Received unexpected control interface accepted response.");
                 }
                 _ => {
+                    pending_request.clear_if(&received_response.id);
                     response_sender
                         .send(received_response)
                         .await
@@ -1156,6 +1159,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
         response_receiver.try_recv().unwrap_err(); // No response should be sent
@@ -1168,6 +1172,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
         assert!(matches!(get_state(&ci), ControlInterfaceState::Connected));
@@ -1179,6 +1184,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
 
@@ -1190,6 +1196,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
         assert!(matches!(
@@ -1309,6 +1316,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn utest_control_interface_reply_dropped_after_agent_lost_keeps_request_pending() {
+        let (response_sender, mut response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        let state = Arc::new(Mutex::new(ControlInterfaceState::AgentDisconnected));
+        ci.pending_request.set(REQUEST_ID_1.to_owned());
+
+        // The reply is read while the writer already marked the agent as disconnected.
+        ControlInterfaceConnection::handle_decoded_response(
+            &state,
+            generate_test_response_update_state_success(REQUEST_ID_1.to_owned()),
+            &ci.response_sender,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+            &ci.pending_request,
+        )
+        .await;
+        response_receiver.try_recv().unwrap_err();
+
+        // The loss handling still finds the request and notifies the caller.
+        ci.pending_request
+            .notify_interrupted(&ci.response_sender)
+            .await;
+        let notice = response_receiver.try_recv().unwrap();
+        assert_eq!(notice.id, REQUEST_ID_1);
+        assert_eq!(notice.content, ResponseType::ConnectionInterrupted);
+
+        // A reply that is forwarded in the Connected state clears the request.
+        ci.pending_request.set(REQUEST_ID_1.to_owned());
+        *state.lock().unwrap() = ControlInterfaceState::Connected;
+        ControlInterfaceConnection::handle_decoded_response(
+            &state,
+            generate_test_response_update_state_success(REQUEST_ID_1.to_owned()),
+            &ci.response_sender,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+            &ci.pending_request,
+        )
+        .await;
+        assert_eq!(response_receiver.try_recv().unwrap().id, REQUEST_ID_1);
+        ci.pending_request
+            .notify_interrupted(&ci.response_sender)
+            .await;
+        response_receiver.try_recv().unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn utest_control_interface_campaign_traffic_does_not_clear_pending_request() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let tmpdir = tempfile::tempdir().unwrap();
+        let fifo_input = tmpdir.path().join(ANKAIOS_INPUT_FIFO_PATH);
+        mkfifo(&fifo_input, Mode::S_IRWXU).unwrap();
+        mkfifo(&tmpdir.path().join(ANKAIOS_OUTPUT_FIFO_PATH), Mode::S_IRWXU).unwrap();
+
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        tmpdir.path().to_str().unwrap().clone_into(&mut ci.path);
+        let (logs_sender, mut logs_receiver) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
+        ci.log_senders_map
+            .insert(REQUEST_ID_1.to_owned(), logs_sender);
+        // The pending cancellation reuses the campaign ID.
+        ci.pending_request.set(REQUEST_ID_1.to_owned());
+
+        ci.prepare_writer();
+        ci.read_from_control_interface();
+        ci.state
+            .lock()
+            .unwrap_or_else(|_| unreachable!())
+            .clone_from(&ControlInterfaceState::Connected);
+
+        sleep(Duration::from_millis(20)).await;
+        let mut file_input =
+            BufWriter::new(pipe::OpenOptions::new().open_sender(&fifo_input).unwrap());
+        let to_ankaios = get_test_proto_from_ankaios_log_entries_response(
+            REQUEST_ID_1.to_owned(),
+            generate_test_proto_log_entries_response(),
+        );
+        file_input
+            .write_all(&to_ankaios.encode_length_delimited_to_vec())
+            .await
+            .unwrap();
+        file_input.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_millis(100), logs_receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (notice_sender, mut notice_receiver) = mpsc::channel::<Response>(1);
+        ci.pending_request.notify_interrupted(&notice_sender).await;
+        assert_eq!(notice_receiver.try_recv().unwrap().id, REQUEST_ID_1);
+
+        ci.remove_log_campaign(REQUEST_ID_1);
+        ci.disconnect().unwrap();
+    }
+
+    #[tokio::test]
     async fn utest_control_interface_forward_log_entries_response_unable_to_find_log_campaign() {
         // Crate mpsc channel
         let (response_sender, mut response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
@@ -1382,6 +1483,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
 
@@ -1402,6 +1504,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
 
@@ -1488,6 +1591,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
 
@@ -1525,6 +1629,7 @@ mod tests {
             &ci.response_sender,
             &mut ci.log_senders_map,
             &mut ci.events_senders_map,
+            &ci.pending_request,
         )
         .await;
 
