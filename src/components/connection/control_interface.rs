@@ -55,6 +55,11 @@ const ANKAIOS_OUTPUT_FIFO_PATH: &str = "output";
 /// Maximum size of a varint in bytes.
 const MAX_VARINT_SIZE: usize = 19;
 
+/// A message for the writer task, tagged with the agent epoch it was created in. The writer drops
+/// the messages of an earlier epoch, so nothing meant for a lost agent session reaches the next
+/// one.
+type EpochMessage = (u64, ToAnkaios);
+
 /// Enum representing the state of the control interface connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
@@ -90,7 +95,7 @@ pub struct ControlInterfaceConnection {
     /// Sender for the response channel.
     response_sender: mpsc::Sender<Response>,
     /// Sender for the writer channel.
-    writer_ch_sender: Option<mpsc::Sender<ToAnkaios>>,
+    writer_ch_sender: Option<mpsc::Sender<EpochMessage>>,
     /// Request ID to logs sender mapping
     log_senders_map: SynchronizedSenderMap<LogResponse>,
     /// Request ID to events sender mapping
@@ -265,7 +270,7 @@ impl ControlInterfaceConnection {
     /// Prepares the writer thread for the control interface.
     /// It uses a [tokio] task that waits for messages and sends them to the output FIFO.
     fn prepare_writer(&mut self) {
-        let (writer_ch_sender, mut writer_ch_receiver) = mpsc::channel::<ToAnkaios>(5);
+        let (writer_ch_sender, mut writer_ch_receiver) = mpsc::channel::<EpochMessage>(5);
         self.writer_ch_sender = Some(writer_ch_sender.clone());
         let output_path = Path::new(&self.path)
             .to_path_buf()
@@ -277,15 +282,19 @@ impl ControlInterfaceConnection {
         let mut logs_sender_shared_map = self.log_senders_map.clone();
         let mut event_sender_shared_map = self.events_senders_map.clone();
         self.writer_thread_handler = Some(spawn(async move {
-            const AGENT_RECONNECT_INTERVAL: u64 = 1;
+            const AGENT_RECONNECT_INTERVAL_MS: u64 = 100;
             let sender = pipe::OpenOptions::new()
-                .open_sender(output_path)
+                .open_sender(&output_path)
                 .map_err(|_| {
                     AnkaiosError::ConnectionError("Could not open output fifo.".to_owned())
                 })?;
             let mut output_file = BufWriter::new(sender);
 
-            while let Some(message) = writer_ch_receiver.recv().await {
+            while let Some((message_epoch, message)) = writer_ch_receiver.recv().await {
+                if message_epoch != agent_epoch.load(Ordering::SeqCst) {
+                    log::debug!("Dropping a message created before the agent was lost.");
+                    continue;
+                }
                 output_file
                     .write_all(&message.encode_length_delimited_to_vec())
                     .await
@@ -304,9 +313,22 @@ impl ControlInterfaceConnection {
                             &response_sender,
                         )
                         .await;
+                        // Close the output fifo to discard any unwritten data and prepare for a new agent connection.
+                        drop(output_file.into_inner());
                         log::warn!("Waiting for the agent..");
-                        sleep(Duration::from_secs(AGENT_RECONNECT_INTERVAL)).await;
-                        ControlInterfaceConnection::send_initial_hello(&writer_ch_sender).await;
+                        output_file = loop {
+                            match pipe::OpenOptions::new().open_sender(&output_path) {
+                                Ok(reopened) => break BufWriter::new(reopened),
+                                Err(_) => {
+                                    sleep(Duration::from_millis(AGENT_RECONNECT_INTERVAL_MS)).await;
+                                }
+                            }
+                        };
+                        ControlInterfaceConnection::send_initial_hello(
+                            &writer_ch_sender,
+                            &agent_epoch,
+                        )
+                        .await;
                     } else {
                         log::error!("Error while flushing to output fifo: '{err}'");
                         // let _ = self.disconnect();
@@ -409,7 +431,7 @@ impl ControlInterfaceConnection {
                         )
                         .await
                         {
-                            Self::send_initial_hello(&writer_ch_sender_clone).await;
+                            Self::send_initial_hello(&writer_ch_sender_clone, &agent_epoch).await;
                         }
                         sleep(Duration::from_millis(SLEEP_DURATION)).await;
                     }
@@ -502,8 +524,12 @@ impl ControlInterfaceConnection {
     ///
     /// ## Arguments
     ///
-    /// * `writer_ch_sender` - A sender for the writer channel.
-    async fn send_initial_hello(writer_ch_sender: &mpsc::Sender<ToAnkaios>) {
+    /// * `writer_ch_sender` - A sender for the writer channel;
+    /// * `agent_epoch` - The counter of agent losses, the hello belongs to the current one.
+    async fn send_initial_hello(
+        writer_ch_sender: &mpsc::Sender<EpochMessage>,
+        agent_epoch: &AtomicU64,
+    ) {
         log::trace!("Sending initial hello message to the control interface.");
         let hello_msg = ToAnkaios {
             to_ankaios_enum: Some(ToAnkaiosEnum::Hello(Hello {
@@ -511,7 +537,7 @@ impl ControlInterfaceConnection {
             })),
         };
         writer_ch_sender
-            .send(hello_msg)
+            .send((agent_epoch.load(Ordering::SeqCst), hello_msg))
             .await
             .unwrap_or_else(|err| {
                 log::error!("Error while sending initial hello message: '{err}'");
@@ -554,6 +580,7 @@ impl Connection for ControlInterfaceConnection {
             self.writer_ch_sender
                 .as_ref()
                 .unwrap_or_else(|| unreachable!()),
+            &self.agent_epoch,
         )
         .await;
 
@@ -617,9 +644,12 @@ impl Connection for ControlInterfaceConnection {
             to_ankaios_enum: Some(ToAnkaiosEnum::Request(request)),
         };
         if let Some(sender) = self.writer_ch_sender.as_ref() {
-            sender.send(message).await.unwrap_or_else(|err| {
-                log::error!("Error while sending request: '{err}'");
-            });
+            sender
+                .send((self.request_epoch, message))
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Error while sending request: '{err}'");
+                });
         }
         Ok(())
     }
@@ -694,7 +724,7 @@ mod tests {
 
     use super::{
         ANKAIOS_INPUT_FIFO_PATH, ANKAIOS_OUTPUT_FIFO_PATH, ANKAIOS_VERSION,
-        ControlInterfaceConnection, ControlInterfaceState, read_protobuf_data,
+        ControlInterfaceConnection, ControlInterfaceState, EpochMessage, read_protobuf_data,
     };
     use crate::components::connection::{
         Connection, forward_log_entries, forward_logs_stop_response,
@@ -1169,6 +1199,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn utest_control_interface_writer_drops_messages_of_lost_agent_session() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let tmpdir = tempfile::tempdir().unwrap();
+        let fifo_output = tmpdir.path().join(ANKAIOS_OUTPUT_FIFO_PATH);
+        mkfifo(&fifo_output, Mode::S_IRWXU).unwrap();
+        let mut file_output = tokio::io::BufReader::new(
+            pipe::OpenOptions::new()
+                .open_receiver(&fifo_output)
+                .unwrap(),
+        );
+
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        tmpdir.path().to_str().unwrap().clone_into(&mut ci.path);
+        ci.prepare_writer();
+        let writer = ci.writer_ch_sender.clone().unwrap();
+
+        // The agent was lost after the first request was queued.
+        ci.agent_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stale = generate_test_request().to_proto();
+        let current = generate_test_request().to_proto();
+        let wrap = |request| ToAnkaios {
+            to_ankaios_enum: Some(ToAnkaiosEnum::Request(request)),
+        };
+        writer.send((0, wrap(stale))).await.unwrap();
+        writer.send((1, wrap(current.clone()))).await.unwrap();
+
+        let binary = tokio_timeout(Duration::from_secs(1), read_protobuf_data(&mut file_output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ToAnkaios::decode(&mut Box::new(binary.as_ref()))
+                .unwrap()
+                .to_ankaios_enum,
+            Some(ToAnkaiosEnum::Request(current))
+        );
+
+        ci.writer_thread_handler.take().unwrap().abort();
+    }
+
+    #[tokio::test]
     async fn utest_control_interface_receive_log_entries() {
         // Crate mpsc channel
         let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
@@ -1513,7 +1585,7 @@ mod tests {
     async fn utest_control_interface_agent_lost_notifies_pending_request() {
         let (response_sender, mut response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
         let mut ci = ControlInterfaceConnection::new(response_sender);
-        let (writer_sender, _writer_receiver) = mpsc::channel::<ToAnkaios>(CHANNEL_SIZE);
+        let (writer_sender, _writer_receiver) = mpsc::channel::<EpochMessage>(CHANNEL_SIZE);
         ci.writer_ch_sender = Some(writer_sender);
         ci.state
             .lock()
@@ -1544,7 +1616,7 @@ mod tests {
     async fn utest_control_interface_campaign_registration_rejected_after_agent_lost() {
         let (response_sender, _) = mpsc::channel::<Response>(CHANNEL_SIZE);
         let mut ci = ControlInterfaceConnection::new(response_sender);
-        let (writer_sender, _writer_receiver) = mpsc::channel::<ToAnkaios>(CHANNEL_SIZE);
+        let (writer_sender, _writer_receiver) = mpsc::channel::<EpochMessage>(CHANNEL_SIZE);
         ci.writer_ch_sender = Some(writer_sender);
         ci.state
             .lock()
