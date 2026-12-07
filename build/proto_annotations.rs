@@ -14,6 +14,8 @@
 
 use tonic_prost_build::Builder;
 
+// [impl->swdd~api-object-serialization~1]
+
 /// This function provides the proto objects with annotations required for:
 /// - serde serialization/deserialization
 /// - changes to the object structure for better usability
@@ -63,7 +65,10 @@ fn annotate_complete_state(builder: Builder) -> Builder {
             "State.configs",
             "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
-        .field_attribute("State.configs", "#[serde(flatten)]")
+        .field_attribute(
+            "State.configs",
+            "#[serde(flatten)]",
+        )
         // Execution states
         .enum_attribute(
             "ExecutionStateEnum",
@@ -230,10 +235,7 @@ fn annotate_agent(builder: Builder) -> Builder {
 
 fn annotate_configs(builder: Builder) -> Builder {
     builder
-        .field_attribute(
-            "ConfigMap.configs",
-            "#[serde(skip_serializing_if = \"::std::collections::HashMap::is_empty\")]",
-        )
+        .field_attribute("ConfigMap.configs", "#[serde(skip_serializing_if = \"::std::collections::HashMap::is_empty\")]")
         .message_attribute("ank_base.ConfigItem", "#[serde(transparent)]")
         .message_attribute("ank_base.ConfigArray", "#[serde(transparent)]")
         .message_attribute("ank_base.ConfigObject", "#[serde(transparent)]")

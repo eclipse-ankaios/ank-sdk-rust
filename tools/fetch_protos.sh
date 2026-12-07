@@ -19,17 +19,19 @@ set -e
 script_dir=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
 usage() {
-    echo "Usage: $0 <ref> [-o|--output <dir>] [-h|--help]"
+    echo "Usage: $0 <ref> [-o|--output <dir>] [--include-annotations] [-h|--help]"
     echo "Fetch the proto files from the Ankaios repository."
     echo ""
     echo "  <ref>                  The branch or tag of the Ankaios repository to fetch from."
-    echo "  -o / --output <dir>    The directory to write the proto files to."
+    echo "  -o / --output <dir>    The directory to write the downloaded files to."
     echo "                         Defaults to the proto directory of this repository."
+    echo "  --include-annotations Also download proto_annotations.rs. Requires --output."
     echo "  -h / --help            Display this help message and exit."
     echo ""
     echo "Example:"
     echo "  $0 main"
     echo "  $0 v1.0.0 --output /tmp/protos"
+    echo "  $0 main --output /tmp/protos --include-annotations"
     exit 0
 }
 
@@ -45,7 +47,8 @@ fi
 REF="$1"
 shift
 
-PROTO_DIR="$script_dir/../proto"
+OUTPUT_DIR=""
+INCLUDE_ANNOTATIONS=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --output|-o)
@@ -53,8 +56,12 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: output flag requires a value" >&2
                 exit 1
             fi
-            PROTO_DIR="$2"
+            OUTPUT_DIR="$2"
             shift 2
+            ;;
+        --include-annotations)
+            INCLUDE_ANNOTATIONS=true
+            shift
             ;;
         --help|-h)
             usage
@@ -66,42 +73,50 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$INCLUDE_ANNOTATIONS" == true && -z "$OUTPUT_DIR" ]]; then
+    echo "Error: --include-annotations requires --output <dir>" >&2
+    exit 1
+fi
+OUTPUT_DIR="${OUTPUT_DIR:-$script_dir/../proto}"
+
 BASE_URL="https://raw.githubusercontent.com/eclipse-ankaios/ankaios/${REF}"
-# Proto files and their location in the Ankaios repository
-declare -A PROTO_FILES=(
+declare -A UPSTREAM_FILES=(
     ["ank_base.proto"]="ankaios_api/proto/ank_base.proto"
     ["control_api.proto"]="ankaios_api/proto/control_api.proto"
     ["grpc_api.proto"]="grpc/proto/grpc_api.proto"
 )
+if [[ "$INCLUDE_ANNOTATIONS" == true ]]; then
+    UPSTREAM_FILES["proto_annotations.rs"]="ankaios_api/build/proto_annotations.rs"
+fi
 
-mkdir -p "$PROTO_DIR"
+mkdir -p "$OUTPUT_DIR"
 
 # Download everything first, so a failure does not leave a partially updated directory
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-for PROTO_FILE in "${!PROTO_FILES[@]}"; do
-    URL="${BASE_URL}/${PROTO_FILES[$PROTO_FILE]}"
-    TMP_PATH="${TMP_DIR}/${PROTO_FILE}"
+for FILE in "${!UPSTREAM_FILES[@]}"; do
+    URL="${BASE_URL}/${UPSTREAM_FILES[$FILE]}"
+    TMP_PATH="${TMP_DIR}/${FILE}"
 
     HTTP_CODE=$(curl -s -w "%{http_code}" -o "$TMP_PATH" "$URL") || HTTP_CODE="000"
 
     if [[ "$HTTP_CODE" -ne 200 ]]; then
-        echo "Error: Failed to download $PROTO_FILE (HTTP $HTTP_CODE)" >&2
+        echo "Error: Failed to download $FILE (HTTP $HTTP_CODE)" >&2
         echo "URL: $URL" >&2
         exit 1
     fi
 
     if [[ ! -s "$TMP_PATH" ]]; then
-        echo "Error: Downloaded $PROTO_FILE is empty" >&2
+        echo "Error: Downloaded $FILE is empty" >&2
         exit 1
     fi
 
-    echo "Successfully downloaded $PROTO_FILE"
+    echo "Successfully downloaded $FILE"
 done
 
-for PROTO_FILE in "${!PROTO_FILES[@]}"; do
-    mv "${TMP_DIR}/${PROTO_FILE}" "${PROTO_DIR}/${PROTO_FILE}"
+for FILE in "${!UPSTREAM_FILES[@]}"; do
+    mv "${TMP_DIR}/${FILE}" "${OUTPUT_DIR}/${FILE}"
 done
 
-echo "Done. Proto files written to $PROTO_DIR"
+echo "Done. Files written to $OUTPUT_DIR"

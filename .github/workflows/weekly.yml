@@ -29,19 +29,12 @@ jobs:
           upstream_dir="$RUNNER_TEMP/upstream_protos"
           report="$RUNNER_TEMP/proto-sync-report.md"
           annotations="build/proto_annotations.rs"
-          tools/fetch_protos.sh main --output "$upstream_dir"
-          curl --fail --silent --show-error --location \
-            --output "$upstream_dir/proto_annotations.rs" \
-            https://raw.githubusercontent.com/eclipse-ankaios/ankaios/main/ankaios_api/build/proto_annotations.rs
-          if [ ! -s "$upstream_dir/proto_annotations.rs" ]; then
-            echo "Error: Downloaded proto_annotations.rs is empty" >&2
-            exit 1
-          fi
+          tools/fetch_protos.sh main --output "$upstream_dir" --include-annotations
 
           compare_file() {
             local path="$1" upstream_file="$2" sdk_file="$3"
             local diff_file="$RUNNER_TEMP/${path##*/}.diff" status=0
-            diff -u -B -Z --label "upstream/$path" --label "$path" \
+            diff -u --label "upstream/$path" --label "$path" \
               "$upstream_file" "$sdk_file" > "$diff_file" || status=$?
             case "$status" in
               0) return 0 ;;
@@ -64,16 +57,7 @@ jobs:
             compare_file "$path" "$upstream_file" "$path"
           done
 
-          # Ignore Rust formatting and upstream-only requirement links.
-          for side in upstream sdk; do
-            input="$annotations"
-            if [ "$side" = upstream ]; then
-              input="$upstream_dir/proto_annotations.rs"
-            fi
-            sed '/^[[:space:]]*\/\/ \[impl->.*\][[:space:]]*$/d' "$input" \
-              | rustfmt --edition 2024 --emit stdout > "$RUNNER_TEMP/$side-annotations.rs"
-          done
-          compare_file "$annotations" "$RUNNER_TEMP/upstream-annotations.rs" "$RUNNER_TEMP/sdk-annotations.rs"
+          compare_file "$annotations" "$upstream_dir/proto_annotations.rs" "$annotations"
 
           if [ -s "$report" ]; then
             echo "diverged=true" >> "$GITHUB_OUTPUT"
