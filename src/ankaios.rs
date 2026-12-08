@@ -452,17 +452,17 @@ impl Ankaios {
 
     fn handle_cancel_response(
         response: Response,
-        response_type_name: &str,
+        expected_response: &ResponseType,
         operation_name: &str,
     ) -> Result<(), AnkaiosError> {
         match response.content {
-            ResponseType::EventsCancelAccepted | ResponseType::LogsCancelAccepted => {
-                log::trace!("Received {response_type_name}: {operation_name} successfully.");
-                Ok(())
-            }
             ResponseType::Error(error) => {
                 log::error!("Error while trying to {operation_name}: {error}");
                 Err(AnkaiosError::AnkaiosResponseError(error))
+            }
+            content if &content == expected_response => {
+                log::trace!("Received {content:?}: {operation_name} successfully.");
+                Ok(())
             }
             _ => {
                 log::error!("Received unexpected response type.");
@@ -1213,7 +1213,11 @@ impl Ankaios {
             .remove_log_campaign(&logs_cancel_request.get_id());
         let response = self.send_request(logs_cancel_request).await?;
 
-        Self::handle_cancel_response(response, "LogsCancelAccepted", "cancel log campaign")
+        Self::handle_cancel_response(
+            response,
+            &ResponseType::LogsCancelAccepted,
+            "cancel log campaign",
+        )
     }
 
     /// Register to an event campaign.
@@ -1295,8 +1299,8 @@ impl Ankaios {
 
         Self::handle_cancel_response(
             response,
-            "EventsCancelAccepted",
-            "unregister from the campaign"
+            &ResponseType::EventsCancelAccepted,
+            "unregister from the campaign",
         )
     }
 }
@@ -4189,7 +4193,7 @@ effectiveState:
 
         let response_error = Response {
             id: request.request_id.clone(),
-            content: super::ResponseType::UpdateStateSuccess(Box::default()),
+            content: super::ResponseType::EventsCancelAccepted,
         };
 
         assert!(response_sender.send(response_error).await.is_ok());
@@ -4488,7 +4492,7 @@ effectiveState:
 
         let response_error = Response {
             id: request.request_id.clone(),
-            content: super::ResponseType::UpdateStateSuccess(Box::default()),
+            content: super::ResponseType::LogsCancelAccepted,
         };
 
         assert!(response_sender.send(response_error).await.is_ok());
