@@ -1293,7 +1293,11 @@ impl Ankaios {
             .remove_events_campaign(&events_cancel_request.get_id());
         let response = self.send_request(events_cancel_request).await?;
 
-        Self::handle_cancel_response(response, "EventsCancelAccepted", "unregister from the campaign")
+        Self::handle_cancel_response(
+            response,
+            "EventsCancelAccepted",
+            "unregister from the campaign"
+        )
     }
 }
 
