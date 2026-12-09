@@ -306,6 +306,7 @@ mod tests {
             "null",
             "desiredState: []",
             "desiredState: {apiVersion: v1, workloads: {nginx: {restartPolicy: invalid}}}",
+            "desiredState: {workloads: {nginx: {restartPolicy: ALWAYS}}}",
             "agents: []",
             "agents: null",
             "agents: {123: {tags: {zone: west}}}",
