@@ -10,53 +10,70 @@ jobs:
     uses: ./.github/workflows/build.yml
 
   check-proto-sync:
-    name: Check proto files are in sync with Ankaios
+    name: Check protobuf definitions and annotations against Ankaios
     runs-on: ubuntu-latest
     permissions:
       contents: read
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
-      ISSUE_TITLE: Proto files out of sync with Ankaios
+      ISSUE_TITLE: Protobuf definitions or annotations out of sync with Ankaios
       ISSUE_LABEL: ci/proto-sync
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Compare proto files with upstream
+      - name: Compare proto files and annotations with upstream
         id: compare
+        shell: bash
         run: |
           upstream_dir="$RUNNER_TEMP/upstream_protos"
-          tools/fetch_protos.sh main --output "$upstream_dir"
-          : > report.md
+          report="$RUNNER_TEMP/proto-sync-report.md"
+          annotations="build/proto_annotations.rs"
+          tools/fetch_protos.sh main --output "$upstream_dir" --include-annotations
+
+          compare_file() {
+            local path="$1" upstream_file="$2" sdk_file="$3"
+            local diff_file="$RUNNER_TEMP/${path##*/}.diff" status=0
+            diff -u --label "upstream/$path" --label "$path" \
+              "$upstream_file" "$sdk_file" > "$diff_file" || status=$?
+            case "$status" in
+              0) return 0 ;;
+              1) ;;
+              *) return "$status" ;;
+            esac
+            {
+              echo "### \`$path\` differs from the upstream version"
+              echo
+              echo '```diff'
+              head -n 200 "$diff_file"
+              echo '```'
+              echo
+            } >> "$report"
+          }
+
+          : > "$report"
           for upstream_file in "$upstream_dir"/*.proto; do
-            file=$(basename "$upstream_file")
-            # Ignore blank lines and a missing trailing newline
-            if ! diff -u -B <(sed -e '$a\' "$upstream_file") <(sed -e '$a\' "proto/$file") > "$RUNNER_TEMP/$file.diff"; then
-              {
-                echo "### \`proto/$file\` differs from the upstream version"
-                echo
-                echo '```diff'
-                head -n 200 "$RUNNER_TEMP/$file.diff"
-                echo '```'
-                echo
-              } >> report.md
-            fi
+            path="proto/${upstream_file##*/}"
+            compare_file "$path" "$upstream_file" "$path"
           done
-          if [ -s report.md ]; then
+
+          compare_file "$annotations" "$upstream_dir/proto_annotations.rs" "$annotations"
+
+          if [ -s "$report" ]; then
             echo "diverged=true" >> "$GITHUB_OUTPUT"
-            cat report.md
+            cat "$report"
           fi
 
       - name: Create or update GitHub issue
         if: steps.compare.outputs.diverged == 'true'
         run: |
           {
-            echo "The proto files in this repository diverge from [eclipse-ankaios/ankaios](https://github.com/eclipse-ankaios/ankaios) \`main\`."
-            echo "Update them and the generated bindings accordingly."
+            echo "The protobuf definitions or build annotations in this repository diverge from [eclipse-ankaios/ankaios](https://github.com/eclipse-ankaios/ankaios) \`main\`."
+            echo "Review the differences and update the SDK as needed."
             echo
             echo "Detected by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
             echo
-            cat report.md
+            cat "$RUNNER_TEMP/proto-sync-report.md"
           } > issue_body.md
 
           existing=$(gh issue list --state open --label "$ISSUE_LABEL" \
@@ -76,5 +93,5 @@ jobs:
           existing=$(gh issue list --state open --label "$ISSUE_LABEL" \
             --json number --jq ".[0].number // empty")
           if [ -n "$existing" ]; then
-            gh issue close "$existing" --comment "Proto files are back in sync with upstream. Closed by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            gh issue close "$existing" --comment "Protobuf definitions and annotations are back in sync with upstream. Closed by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
           fi

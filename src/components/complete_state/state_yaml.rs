@@ -84,7 +84,7 @@ fn parse_agent_tags(value: Value) -> Result<ank_base::AgentMap, AnkaiosError> {
 struct DesiredStateUpdate {
     api_version: String,
     workloads: Option<HashMap<String, WorkloadUpdate>>,
-    configs: Option<ank_base::ConfigMap>,
+    configs: Option<HashMap<String, ank_base::ConfigItem>>,
 }
 
 impl From<DesiredStateUpdate> for ank_base::State {
@@ -97,7 +97,9 @@ impl From<DesiredStateUpdate> for ank_base::State {
                     .map(|(name, workload)| (name, workload.into()))
                     .collect(),
             }),
-            configs: update.configs,
+            configs: update
+                .configs
+                .map(|configs| ank_base::ConfigMap { configs }),
         }
     }
 }
@@ -234,8 +236,17 @@ mod tests {
 }
 "#;
 
-        let state = parse(state_json).unwrap();
-        let workloads = state.desired_state.unwrap().workloads.unwrap().workloads;
+        let state = parse(state_json).expect("CLI JSON should parse");
+        let desired = state.desired_state.expect("desiredState should be present");
+        let configs = desired.configs.expect("configs should be present").configs;
+        assert_eq!(
+            configs["config1"].config_item_enum,
+            Some(ank_base::ConfigItemEnum::String("value1".to_owned()))
+        );
+        let workloads = desired
+            .workloads
+            .expect("workloads should be present")
+            .workloads;
         let workload = &workloads["nginx_test"];
         assert_eq!(workload.agent.as_deref(), Some(""));
         assert_eq!(
@@ -289,6 +300,21 @@ mod tests {
     }
 
     #[test]
+    fn utest_from_state_yaml_preserves_empty_and_omitted_configs() {
+        for (yaml, expected) in [
+            ("desiredState: {apiVersion: v1}", None),
+            (
+                "desiredState: {apiVersion: v1, configs: {}}",
+                Some(ank_base::ConfigMap::default()),
+            ),
+        ] {
+            let state = parse(yaml).expect("CLI YAML should parse");
+            let desired = state.desired_state.expect("desiredState should be present");
+            assert_eq!(desired.configs, expected);
+        }
+    }
+
+    #[test]
     fn utest_from_state_yaml_preserves_empty_and_omitted_agent_tags() {
         let state =
             parse("agents: {agent_A: {tags: {}}, agent_B: {status: {freeMemory: 1024}}}").unwrap();
@@ -306,6 +332,7 @@ mod tests {
             "null",
             "desiredState: []",
             "desiredState: {apiVersion: v1, workloads: {nginx: {restartPolicy: invalid}}}",
+            "desiredState: {apiVersion: v1, configs: [value]}",
             "desiredState: {workloads: {nginx: {restartPolicy: ALWAYS}}}",
             "agents: []",
             "agents: null",
