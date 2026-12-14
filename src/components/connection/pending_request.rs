@@ -45,8 +45,10 @@ impl PendingRequest {
     }
 
     /// Notifies the caller waiting for the reply, if any, that the connection was interrupted.
-    /// The notification is queued after all the replies already received.
-    pub(crate) async fn notify_interrupted(&self, response_sender: &mpsc::Sender<Response>) {
+    /// The notification is queued after all the replies already received. If the queue is full
+    /// it is delivered from a separate task, so that the caller's recovery never waits for the
+    /// queue to be drained.
+    pub(crate) fn notify_interrupted(&self, response_sender: &mpsc::Sender<Response>) {
         let pending = self
             .request_id
             .lock()
@@ -54,15 +56,24 @@ impl PendingRequest {
             .take();
         if let Some(id) = pending {
             log::warn!("The connection was interrupted while waiting for the reply to '{id}'.");
-            response_sender
-                .send(Response {
-                    id,
-                    content: ResponseType::ConnectionInterrupted,
-                })
-                .await
-                .unwrap_or_else(|err| {
-                    log::error!("Error while sending response: '{err}'");
-                });
+            let notification = Response {
+                id,
+                content: ResponseType::ConnectionInterrupted,
+            };
+            match response_sender.try_send(notification) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(undelivered)) => {
+                    let queue = response_sender.clone();
+                    tokio::spawn(async move {
+                        queue.send(undelivered).await.unwrap_or_else(|err| {
+                            log::error!("Error while sending response: '{err}'");
+                        });
+                    });
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    log::error!("Error while sending response: the receiver was dropped.");
+                }
+            }
         }
     }
 }
@@ -90,22 +101,43 @@ mod tests {
         let pending = PendingRequest::default();
 
         // Nothing is pending.
-        pending.notify_interrupted(&response_sender).await;
+        pending.notify_interrupted(&response_sender);
         assert!(response_receiver.try_recv().is_err());
 
         // A reply to another request does not clear the pending one.
         pending.set(REQUEST_ID.to_owned());
         pending.clear_if("another_request");
-        pending.notify_interrupted(&response_sender).await;
+        pending.notify_interrupted(&response_sender);
         let notification = response_receiver.try_recv().unwrap();
         assert_eq!(notification.id, REQUEST_ID);
         assert_eq!(notification.content, ResponseType::ConnectionInterrupted);
 
         // The pending request is only notified once, and not after its reply was received.
-        pending.notify_interrupted(&response_sender).await;
+        pending.notify_interrupted(&response_sender);
         pending.set(REQUEST_ID.to_owned());
         pending.clear_if(REQUEST_ID);
-        pending.notify_interrupted(&response_sender).await;
+        pending.notify_interrupted(&response_sender);
         assert!(response_receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn utest_pending_request_notify_interrupted_does_not_block_on_full_queue() {
+        let (response_sender, mut response_receiver) = mpsc::channel(1);
+        let pending = PendingRequest::default();
+        response_sender
+            .try_send(crate::components::response::Response {
+                id: "delayed_reply".to_owned(),
+                content: ResponseType::ConnectionInterrupted,
+            })
+            .unwrap();
+        pending.set(REQUEST_ID.to_owned());
+
+        // Returns right away although nobody drains the queue.
+        pending.notify_interrupted(&response_sender);
+
+        assert_eq!(response_receiver.recv().await.unwrap().id, "delayed_reply");
+        let notification = response_receiver.recv().await.unwrap();
+        assert_eq!(notification.id, REQUEST_ID);
+        assert_eq!(notification.content, ResponseType::ConnectionInterrupted);
     }
 }

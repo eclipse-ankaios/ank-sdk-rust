@@ -631,7 +631,7 @@ async fn run_reader_loop<T: ReaderTransport>(
         logs_sender_map.clear();
         events_sender_map.clear();
         // Queued after the replies already received, so a reply that made it is not lost.
-        pending_request.notify_interrupted(&response_sender).await;
+        pending_request.notify_interrupted(&response_sender);
         log::warn!(
             "Lost connection to the Ankaios server, attempting to reconnect every {RECONNECT_INTERVAL_MILLIS}ms..."
         );
@@ -1685,8 +1685,7 @@ mod tests {
         connection.write_request(request.clone()).await.unwrap();
         connection
             .pending_request
-            .notify_interrupted(&response_sender)
-            .await;
+            .notify_interrupted(&response_sender);
         assert_eq!(response_receiver.try_recv().unwrap().id, request_id);
 
         // A failed write is not left pending.
@@ -1694,8 +1693,7 @@ mod tests {
         assert!(connection.write_request(request).await.is_err());
         connection
             .pending_request
-            .notify_interrupted(&response_sender)
-            .await;
+            .notify_interrupted(&response_sender);
         assert!(response_receiver.try_recv().is_err());
     }
 

@@ -221,7 +221,7 @@ impl ControlInterfaceConnection {
         logs_sender_map.clear();
         events_sender_map.clear();
         // Queued after the replies already received, so a reply that made it is not lost.
-        pending_request.notify_interrupted(response_sender).await;
+        pending_request.notify_interrupted(response_sender);
         true
     }
 
@@ -1446,9 +1446,7 @@ mod tests {
         response_receiver.try_recv().unwrap_err();
 
         // The loss handling still finds the request and notifies the caller.
-        ci.pending_request
-            .notify_interrupted(&ci.response_sender)
-            .await;
+        ci.pending_request.notify_interrupted(&ci.response_sender);
         let notice = response_receiver.try_recv().unwrap();
         assert_eq!(notice.id, REQUEST_ID_1);
         assert_eq!(notice.content, ResponseType::ConnectionInterrupted);
@@ -1466,9 +1464,7 @@ mod tests {
         )
         .await;
         assert_eq!(response_receiver.try_recv().unwrap().id, REQUEST_ID_1);
-        ci.pending_request
-            .notify_interrupted(&ci.response_sender)
-            .await;
+        ci.pending_request.notify_interrupted(&ci.response_sender);
         response_receiver.try_recv().unwrap_err();
     }
 
@@ -1513,7 +1509,7 @@ mod tests {
             .unwrap();
 
         let (notice_sender, mut notice_receiver) = mpsc::channel::<Response>(1);
-        ci.pending_request.notify_interrupted(&notice_sender).await;
+        ci.pending_request.notify_interrupted(&notice_sender);
         assert_eq!(notice_receiver.try_recv().unwrap().id, REQUEST_ID_1);
 
         ci.remove_log_campaign(REQUEST_ID_1);
