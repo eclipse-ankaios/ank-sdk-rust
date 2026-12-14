@@ -506,7 +506,22 @@ impl ControlInterfaceConnection {
                     log::warn!("Received unexpected control interface accepted response.");
                 }
                 _ => {
-                    pending_request.clear_if(&received_response.id);
+                    // The state is checked again and the request is cleared under the same lock
+                    // that the agent loss takes to change the state.
+                    let accepted = {
+                        let state_guard = state.lock().unwrap_or_else(|_| unreachable!());
+                        let connected = *state_guard == ControlInterfaceState::Connected;
+                        if connected {
+                            pending_request.clear_if(&received_response.id);
+                        }
+                        connected
+                    };
+                    if !accepted {
+                        log::warn!(
+                            "Received response {received_response:?}, but the agent was lost. Ignoring.."
+                        );
+                        return;
+                    }
                     response_sender
                         .send(received_response)
                         .await
@@ -612,13 +627,19 @@ impl Connection for ControlInterfaceConnection {
     fn disconnect(&mut self) -> Result<(), AnkaiosError> {
         if !matches!(
             *self.state.lock().unwrap_or_else(|_| unreachable!()),
-            ControlInterfaceState::Initialized | ControlInterfaceState::Connected
+            ControlInterfaceState::Initialized
+                | ControlInterfaceState::Connected
+                | ControlInterfaceState::AgentDisconnected
         ) {
             return Err(AnkaiosError::ConnectionError(
                 "Already disconnected.".to_owned(),
             ));
         }
         if let Some(handler) = self.read_thread_handler.take() {
+            handler.abort();
+        }
+        // The writer may be waiting for a new agent, which it would do forever.
+        if let Some(handler) = self.writer_thread_handler.take() {
             handler.abort();
         }
         self.state
@@ -1313,6 +1334,30 @@ mod tests {
         ci.remove_log_campaign(REQUEST_ID_1);
         ci.disconnect().unwrap();
         assert_eq!(get_state(&ci), ControlInterfaceState::Terminated);
+    }
+
+    #[tokio::test]
+    async fn utest_control_interface_disconnect_while_agent_lost_stops_tasks() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        ci.state
+            .lock()
+            .unwrap()
+            .clone_from(&ControlInterfaceState::AgentDisconnected);
+        // Stands for the writer waiting for the agent to come back.
+        let waiting_writer = spawn(async {
+            loop {
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let abort_handle = waiting_writer.abort_handle();
+        ci.writer_thread_handler = Some(waiting_writer);
+
+        ci.disconnect().unwrap();
+
+        assert_eq!(get_state(&ci), ControlInterfaceState::Terminated);
+        sleep(Duration::from_millis(50)).await;
+        assert!(abort_handle.is_finished());
     }
 
     #[tokio::test]
