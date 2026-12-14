@@ -625,6 +625,12 @@ impl Connection for ControlInterfaceConnection {
     }
 
     fn disconnect(&mut self) -> Result<(), AnkaiosError> {
+        if let Some(handler) = self.read_thread_handler.take() {
+            handler.abort();
+        }
+        if let Some(handler) = self.writer_thread_handler.take() {
+            handler.abort();
+        }
         if !matches!(
             *self.state.lock().unwrap_or_else(|_| unreachable!()),
             ControlInterfaceState::Initialized
@@ -634,13 +640,6 @@ impl Connection for ControlInterfaceConnection {
             return Err(AnkaiosError::ConnectionError(
                 "Already disconnected.".to_owned(),
             ));
-        }
-        if let Some(handler) = self.read_thread_handler.take() {
-            handler.abort();
-        }
-        // The writer may be waiting for a new agent, which it would do forever.
-        if let Some(handler) = self.writer_thread_handler.take() {
-            handler.abort();
         }
         self.state
             .lock()
@@ -1356,6 +1355,29 @@ mod tests {
         ci.disconnect().unwrap();
 
         assert_eq!(get_state(&ci), ControlInterfaceState::Terminated);
+        sleep(Duration::from_millis(50)).await;
+        assert!(abort_handle.is_finished());
+    }
+
+    #[tokio::test]
+    async fn utest_control_interface_disconnect_after_connection_closed_stops_writer() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        ci.state
+            .lock()
+            .unwrap()
+            .clone_from(&ControlInterfaceState::ConnectionClosed);
+        let writer = spawn(async {
+            loop {
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let abort_handle = writer.abort_handle();
+        ci.writer_thread_handler = Some(writer);
+
+        // The error is still reported, but the writer must not outlive the connection.
+        ci.disconnect().unwrap_err();
+
         sleep(Duration::from_millis(50)).await;
         assert!(abort_handle.is_finished());
     }
