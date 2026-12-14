@@ -313,6 +313,9 @@ impl ControlInterfaceConnection {
                             &response_sender,
                         )
                         .await;
+                        // Everything still queued belongs to the lost agent. Draining it keeps the
+                        // callers blocked on a full queue from waiting for the agent to return.
+                        while writer_ch_receiver.try_recv().is_ok() {}
                         // Close the output fifo to discard any unwritten data and prepare for a new agent connection.
                         drop(output_file.into_inner());
                         log::warn!("Waiting for the agent..");
@@ -1263,6 +1266,47 @@ mod tests {
                 .to_ankaios_enum,
             Some(ToAnkaiosEnum::Request(current))
         );
+
+        ci.writer_thread_handler.take().unwrap().abort();
+    }
+
+    #[tokio::test]
+    async fn utest_control_interface_writer_drains_queue_when_agent_lost() {
+        let (response_sender, _response_receiver) = mpsc::channel::<Response>(CHANNEL_SIZE);
+        let tmpdir = tempfile::tempdir().unwrap();
+        mkfifo(&tmpdir.path().join(ANKAIOS_OUTPUT_FIFO_PATH), Mode::S_IRWXU).unwrap();
+        let agent_side = pipe::OpenOptions::new()
+            .open_receiver(tmpdir.path().join(ANKAIOS_OUTPUT_FIFO_PATH))
+            .unwrap();
+
+        let mut ci = ControlInterfaceConnection::new(response_sender);
+        tmpdir.path().to_str().unwrap().clone_into(&mut ci.path);
+        ci.prepare_writer();
+        let writer = ci.writer_ch_sender.clone().unwrap();
+        sleep(Duration::from_millis(20)).await; // the writer opens the fifo
+        drop(agent_side);
+
+        // The first message fails to be written and the rest stays queued, filling the queue.
+        let message = || {
+            (
+                0,
+                ToAnkaios {
+                    to_ankaios_enum: Some(ToAnkaiosEnum::Request(
+                        generate_test_request().to_proto(),
+                    )),
+                },
+            )
+        };
+        for _ in 0..5 {
+            writer.try_send(message()).unwrap();
+        }
+        writer.send(message()).await.unwrap();
+
+        // The writer waits for a new agent, which must not block whoever queues a message.
+        tokio_timeout(Duration::from_secs(1), writer.send(message()))
+            .await
+            .expect("the queue should have been drained")
+            .unwrap();
 
         ci.writer_thread_handler.take().unwrap().abort();
     }
