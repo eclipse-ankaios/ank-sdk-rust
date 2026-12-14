@@ -196,7 +196,7 @@ impl ControlInterfaceConnection {
     /// ## Returns
     ///
     /// `true` if the connection was established and is now marked as disconnected.
-    async fn handle_agent_lost(
+    fn handle_agent_lost(
         state: &Arc<Mutex<ControlInterfaceState>>,
         agent_epoch: &AtomicU64,
         logs_sender_map: &mut SynchronizedSenderMap<LogResponse>,
@@ -311,8 +311,7 @@ impl ControlInterfaceConnection {
                             &mut event_sender_shared_map,
                             &pending_request,
                             &response_sender,
-                        )
-                        .await;
+                        );
                         // Everything still queued belongs to the lost agent. Draining it keeps the
                         // callers blocked on a full queue from waiting for the agent to return.
                         while writer_ch_receiver.try_recv().is_ok() {}
@@ -431,9 +430,7 @@ impl ControlInterfaceConnection {
                             &mut event_sender_shared_map,
                             &pending_request,
                             &response_sender_clone,
-                        )
-                        .await
-                        {
+                        ) {
                             Self::send_initial_hello(&writer_ch_sender_clone, &agent_epoch).await;
                         }
                         sleep(Duration::from_millis(SLEEP_DURATION)).await;
@@ -1762,17 +1759,14 @@ mod tests {
         ci.events_senders_map
             .insert(REQUEST_ID_1.to_owned(), events_sender);
 
-        assert!(
-            ControlInterfaceConnection::handle_agent_lost(
-                &ci.state,
-                &ci.agent_epoch,
-                &mut ci.log_senders_map,
-                &mut ci.events_senders_map,
-                &ci.pending_request,
-                &ci.response_sender,
-            )
-            .await
-        );
+        assert!(ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+            &ci.pending_request,
+            &ci.response_sender,
+        ));
         assert_eq!(get_state(&ci), ControlInterfaceState::AgentDisconnected);
 
         assert_eq!(logs_receiver.recv().await, Some(buffered));
@@ -1780,17 +1774,14 @@ mod tests {
         assert_eq!(events_receiver.recv().await, None);
 
         // Already disconnected, nothing happens a second time.
-        assert!(
-            !ControlInterfaceConnection::handle_agent_lost(
-                &ci.state,
-                &ci.agent_epoch,
-                &mut ci.log_senders_map,
-                &mut ci.events_senders_map,
-                &ci.pending_request,
-                &ci.response_sender,
-            )
-            .await
-        );
+        assert!(!ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+            &ci.pending_request,
+            &ci.response_sender,
+        ));
     }
 
     #[tokio::test]
@@ -1807,17 +1798,14 @@ mod tests {
         let request = generate_test_request().to_proto();
         let request_id = request.request_id.clone();
         ci.write_request(request).await.unwrap();
-        assert!(
-            ControlInterfaceConnection::handle_agent_lost(
-                &ci.state,
-                &ci.agent_epoch,
-                &mut ci.log_senders_map,
-                &mut ci.events_senders_map,
-                &ci.pending_request,
-                &ci.response_sender,
-            )
-            .await
-        );
+        assert!(ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+            &ci.pending_request,
+            &ci.response_sender,
+        ));
 
         let notification = response_receiver.try_recv().unwrap();
         assert_eq!(notification.id, request_id);
@@ -1839,17 +1827,14 @@ mod tests {
         ci.write_request(generate_test_request().to_proto())
             .await
             .unwrap();
-        assert!(
-            ControlInterfaceConnection::handle_agent_lost(
-                &ci.state,
-                &ci.agent_epoch,
-                &mut ci.log_senders_map,
-                &mut ci.events_senders_map,
-                &ci.pending_request,
-                &ci.response_sender,
-            )
-            .await
-        );
+        assert!(ControlInterfaceConnection::handle_agent_lost(
+            &ci.state,
+            &ci.agent_epoch,
+            &mut ci.log_senders_map,
+            &mut ci.events_senders_map,
+            &ci.pending_request,
+            &ci.response_sender,
+        ));
 
         let (logs_sender, _logs_receiver) = mpsc::channel::<LogResponse>(CHANNEL_SIZE);
         assert!(matches!(
