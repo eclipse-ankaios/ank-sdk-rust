@@ -55,6 +55,12 @@ pub enum AnkaiosError {
     /// Represents an error related to the connection.
     #[error("Connection error: {0}")]
     ConnectionError(String),
+    /// Represents an error that occurs when the connection was interrupted after a request was
+    /// sent but before its reply was received. The request is not replayed and it may or may not
+    /// have been applied by [Ankaios](https://eclipse-ankaios.github.io/ankaios), so check the
+    /// current state before deciding whether to retry it.
+    #[error("Request outcome unknown: {0}")]
+    RequestOutcomeUnknown(String),
     /// Represents an error returned by the server in response to a distinct request.
     /// e.g. due to insufficient reading rights by the requester.
     #[error("Ankaios response error: {0}")]
